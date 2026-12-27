@@ -4,9 +4,9 @@
 #   printf 'PORT=8766\n' > /etc/websh/staging.env
 #   systemctl enable --now websh@staging
 #
-# Instances are fully isolated: own port, own state directory
-# (/var/lib/websh-<name>), own env file. The single-instance
-# websh.service remains the default path for one-box deployments.
+# Separate ports and state directories do not isolate OS permissions.
+# Instances share the websh account unless you override User and Group.
+# See docs/deployment.md before starting instances for different teams.
 #
 # NOTE: derived from websh.service — apply hardening/option changes
 # to BOTH files.
@@ -34,8 +34,8 @@ EnvironmentFile=/etc/websh/%i.env
 # /var/lib/websh-%i owned by the service user and keeps it writable
 # despite ProtectSystem=strict / ProtectHome=read-only, so the lazily
 # created websh.creds.json (mode 0600) has somewhere to live the moment
-# the vault is enabled. It is per-instance, so instances never share a
-# credential store.
+# the vault is enabled. Use a separate service user to keep other
+# instances from reading this store.
 StateDirectory=websh-%i
 # Writable log home for the optional access log and session recordings:
 # ProtectSystem=strict makes everything else read-only, and the server
