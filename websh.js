@@ -8879,6 +8879,7 @@ const _fbTrap = makeModalTrap('fbOv', () => {
 function showFileBrowser(id) {
   let p = panes[id];
   if (!p || !p.sid) return;
+  stopFbWindow();
   _fbId = id;
   // Which machine this is. The browser can delete and rename, and with
   // several panes open (or after a nested ssh changed OSC 7) the rows
@@ -8965,6 +8966,7 @@ function fbCopyPath() {
 }
 
 function closeFb() {
+  stopFbWindow();
   cancelFbForeground();
   // Drop any armed confirmation without running its DOM restore — the
   // list is about to be discarded, and a stale closure would otherwise
@@ -9088,8 +9090,89 @@ function reloadFbDir() {
   if (_fbCurPath) loadFbDir(_fbCurPath);
 }
 
+// Keep one real, focusable row and its filename in the document for
+// every entry. Find-in-page, Tab, sorting, filtering and Shift-click
+// still see the whole directory. Only the expensive icons, metadata
+// and controls follow the viewport in a large directory.
+const FB_WINDOW_MIN = 200;
+const FB_WINDOW_MARGIN = 240;     // about eight rows above and below
+let _fbWindow = null;
+
+function stopFbWindow() {
+  if (!_fbWindow) return;
+  _fbWindow.stop();
+  _fbWindow = null;
+}
+
+function watchFbWindow(list) {
+  let rows = [], detailed = new Set();
+  function paint() {
+    let box = list.getBoundingClientRect();
+    if (!box.height) return;
+    // Measure before changing the DOM. An inline editor can be taller
+    // than a file row, so use actual positions, including on phones.
+    let low = 0, high = rows.length;
+    while (low < high) {
+      let mid = (low + high) >>> 1;
+      if (rows[mid].getBoundingClientRect().bottom < box.top - FB_WINDOW_MARGIN) low = mid + 1;
+      else high = mid;
+    }
+    let keep = new Set();
+    for (let i = low; i < rows.length; i++) {
+      if (rows[i].getBoundingClientRect().top > box.bottom + FB_WINDOW_MARGIN) break;
+      keep.add(rows[i]);
+    }
+    // Shift-Tab from the footer must hit the last Delete button. A
+    // focused row stays intact even if the user scrolls it out of view.
+    if (rows.length) keep.add(rows[rows.length - 1]);
+    let active = document.activeElement && document.activeElement.closest('.fb-row');
+    if (active && active.parentNode === list && active._fbEntry) {
+      keep.add(active);
+      let prev = active.previousElementSibling;
+      while (prev && prev.classList.contains('fb-hide')) prev = prev.previousElementSibling;
+      if (prev && prev._fbEntry) keep.add(prev);
+    }
+    for (let row of detailed) {
+      if (keep.has(row) || row.matches('.fb-edit,.fb-confirm')) continue;
+      // Keep the actual name node in place, including a browser's
+      // text selection or find-in-page match inside it.
+      let name = row.querySelector('.fb-nm');
+      while (name.previousSibling) name.previousSibling.remove();
+      while (name.nextSibling) name.nextSibling.remove();
+      if (name.firstElementChild) name.firstElementChild.remove();  // link badge
+      detailed.delete(row);
+    }
+    for (let row of keep) {
+      if (detailed.has(row)) continue;
+      let e = row._fbEntry;
+      fillFbRow(row, fbIsDir(e) ? null : e.size, e.mtime);
+      wireFbRow(row, row._fbPath, e.name, e.type);
+      detailed.add(row);
+    }
+  }
+  let resize = new ResizeObserver(paint);
+  resize.observe(list);
+  list.addEventListener('scroll', paint);
+  list.addEventListener('focusin', paint);
+  return {
+    refresh() {
+      rows = fbVisibleRows().filter(row => row._fbEntry);
+      paint();
+    },
+    stop() {
+      resize.disconnect();
+      list.removeEventListener('scroll', paint);
+      list.removeEventListener('focusin', paint);
+      list.textContent = '';
+      _fbEntries = null;
+    }
+  };
+}
+
 function renderFbEntries(entries, absPath) {
   let list = $('fbList');
+  stopFbWindow();
+  let large = entries.length >= FB_WINDOW_MIN && typeof ResizeObserver !== 'undefined';
   // Every row here is about to be replaced, so an armed confirmation
   // from the previous listing no longer refers to anything on screen.
   _fbConfirm = null;
@@ -9113,7 +9196,7 @@ function renderFbEntries(entries, absPath) {
   for (let e of sortFbEntries(entries)) {
     let fullPath = absPath.endsWith('/') ? absPath + e.name : absPath + '/' + e.name;
     let row = makeFbRow(e.type, e.name, fbIsDir(e) ? null : e.size, e.mtime,
-                        {dirLink: fbIsDir(e) && e.type === 'l'});
+                        {dirLink: fbIsDir(e) && e.type === 'l', defer: large});
     // While a row is showing an inline editor (delete-confirm or rename)
     // it stops being a download/navigate target — otherwise the click
     // that lands next to the editor would act on the row underneath.
@@ -9144,7 +9227,12 @@ function renderFbEntries(entries, absPath) {
         if (id) startFastDownload(id, fullPath);
       });
     }
-    wireFbRow(row, fullPath, e.name, e.type);
+    if (large) {
+      row._fbEntry = e;
+      row._fbPath = fullPath;
+    } else {
+      wireFbRow(row, fullPath, e.name, e.type);
+    }
     makeFbRowKeyboardable(row);
     list.appendChild(row);
   }
@@ -9154,6 +9242,7 @@ function renderFbEntries(entries, absPath) {
     list.appendChild(m);
   }
   // Apply the dotfile toggle and any active name filter to the fresh rows.
+  if (large) _fbWindow = watchFbWindow(list);
   applyFbVisibility();
 }
 
@@ -9188,7 +9277,20 @@ function fbRowIsDir(row) {
 function makeFbRow(type, name, size, mtime, o) {
   let row = document.createElement('div');
   row.className = 'fb-row';
-  let dirLink = !!(o && o.dirLink);
+  row.dataset.type = type;
+  row.dataset.name = name;
+  if (o && o.dirLink) { row.dataset.dirlink = '1'; row.title = 'Link to a folder'; }
+  let label = document.createElement('span');
+  label.className = 'fb-nm';
+  label.textContent = name;
+  row.appendChild(label);
+  if (!(o && o.defer)) fillFbRow(row, size, mtime, o && o.noActions);
+  return row;
+}
+
+function fillFbRow(row, size, mtime, noActions) {
+  let {name, type, dirlink} = row.dataset;
+  let dirLink = dirlink === '1';
   let icon = ic(type === 'd' || dirLink ? 'folder' : type === 'l' ? 'link' : 'file');
   let sizeStr = '';
   if (size !== null && size !== undefined) {
@@ -9200,22 +9302,20 @@ function makeFbRow(type, name, size, mtime, o) {
   // Rename + delete live in a fixed-width group at the far right, after
   // the metadata columns. The ".." row gets no buttons, but the empty
   // group keeps its width so the size/date columns stay aligned.
-  row.dataset.type = type;
-  if (dirLink) { row.dataset.dirlink = '1'; row.title = 'Link to a folder'; }
-  row.innerHTML =
-    (o && o.noActions ? '<span class="fb-ck-sp" style="width:14px;flex-shrink:0"></span>'
-                      : '<input type="checkbox" class="fb-ck" tabindex="-1">') +
-    '<span class="fb-ic">' + icon + '</span>' +
-    '<span class="fb-nm">' + esc(name) +
-      (dirLink ? '<span class="fb-lnk" title="Link to a folder">' + ic('link') + '</span>' : '') +
-    '</span>' +
+  if (dirLink) row.firstElementChild.insertAdjacentHTML('beforeend',
+    '<span class="fb-lnk" title="Link to a folder">' + ic('link') + '</span>');
+  row.insertAdjacentHTML('afterbegin',
+    (noActions ? '<span class="fb-ck-sp" style="width:14px;flex-shrink:0"></span>'
+               : '<input type="checkbox" class="fb-ck" tabindex="-1">') +
+    '<span class="fb-ic">' + icon + '</span>');
+  row.insertAdjacentHTML('beforeend',
     '<span class="fb-sz">' + esc(sizeStr) + '</span>' +
     '<span class="fb-dt">' + esc(fbDate(mtime)) + '</span>' +
-    '<span class="fb-act"></span>';
+    '<span class="fb-act"></span>');
   // The action buttons carry the (remote-controlled) filename in an
   // attribute, so they are built with the DOM API: setAttribute never
   // parses markup, whatever the name contains.
-  if (!(o && o.noActions)) {
+  if (!noActions) {
     let acts = row.querySelector('.fb-act');
     for (let [cls, attr, title, glyph] of [
         ['fb-ren', 'data-fb-ren', 'Rename', 'pencil'],
@@ -9230,10 +9330,10 @@ function makeFbRow(type, name, size, mtime, o) {
     }
   }
   let ck = row.querySelector('.fb-ck');
-  if (ck) ck.setAttribute('aria-label', 'Select ' + name);
-  // The visibility pass (dotfile toggle + name filter) reads the name here.
-  row.dataset.name = name;
-  return row;
+  if (ck) {
+    ck.setAttribute('aria-label', 'Select ' + name);
+    ck.checked = _fbSel.has(name);
+  }
 }
 
 // "3 Feb 14:05" within the last ~6 months, "3 Feb 2024" beyond it —
@@ -9311,6 +9411,7 @@ function reorderFbRows() {
     list.insertBefore(row, anchor);
     anchor = row.nextSibling;
   }
+  if (_fbWindow) _fbWindow.refresh();
   return true;
 }
 
@@ -9382,10 +9483,11 @@ function askFbDelete(row, fullPath, name, type) {
     row.classList.remove('fb-confirm');
     row.innerHTML = restore;
     wireFbRow(row, fullPath, name, type);
-    applyFbVisibility();
     // The focused Cancel button was just destroyed; without this, focus
     // fell to <body> and the next Tab restarted at the top of the modal.
+    // Restore it before an offscreen row can shed its controls.
     if (hadFocus) { let b = row.querySelector('[data-fb-del]'); if (b) b.focus(); }
+    applyFbVisibility();
   };
   _fbConfirm = done;
   row.querySelector('.fb-cf-no').addEventListener('click', ev => {
@@ -9469,6 +9571,7 @@ function applyFbVisibility() {
   // Rows just hidden by the filter drop out of the selection: the strip
   // must never count something the user can no longer see.
   syncFbSel();
+  if (_fbWindow) _fbWindow.refresh();
 }
 function applyFbFilter() { applyFbVisibility(); }
 
@@ -9515,8 +9618,9 @@ function askFbRename(row, fullPath, name, type) {
     row.classList.remove('fb-edit');
     row.innerHTML = restore;
     wireFbRow(row, fullPath, name, type);
-    applyFbVisibility();
+    // Focus pins the button while the viewport is updated after Escape.
     if (hadFocus) { let b = row.querySelector('[data-fb-ren]'); if (b) b.focus(); }
+    applyFbVisibility();
   };
   _fbConfirm = done;
   let commit = () => {

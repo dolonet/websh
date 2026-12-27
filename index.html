@@ -521,6 +521,9 @@
     .fb-up:hover{color:var(--tx);border-color:var(--dim)}
     .fb-list{flex:1;overflow-y:auto;padding:4px 0;min-height:180px}
     .fb-row{display:flex;align-items:center;gap:8px;padding:7px 14px;cursor:pointer;font-size:13px;transition:.1s}
+    /* A filename in a large directory holds the space for a 16px icon
+       even while the icon and controls are out of the viewport. */
+    .fb-row>.fb-nm:only-child{min-height:16px;margin-left:50px}
     /* Selection checkbox. Dim until the row is hovered or something is
        selected, so an ordinary browse isn't a column of empty boxes. */
     .fb-ck{flex-shrink:0;width:14px;height:14px;margin:0;accent-color:var(--ac);cursor:pointer;opacity:.35;transition:opacity .12s}
