@@ -2159,7 +2159,8 @@ class TestSessionRecording(unittest.TestCase):
             files = os.listdir(d)
             self.assertEqual(len(files), 1)
             path = os.path.join(d, files[0])
-            self.assertTrue(files[0].endswith("-" + s.id + ".cast"))
+            self.assertRegex(files[0], r"-[0-9a-f]{16}\.cast$")
+            self.assertNotIn(s.id, files[0])
             self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
             lines = open(path, encoding="utf-8").read().splitlines()
             header = json.loads(lines[0])
@@ -2309,7 +2310,7 @@ class TestSessionRecording(unittest.TestCase):
             s._rec_open(80, 24)
             s._rec_close()
             self.assertEqual(os.stat(d).st_mode & 0o777, 0o700,
-                             "filenames carry live sids - dir must be 0700")
+                             "recordings can contain private output - dir must be 0700")
         finally:
             server.WEBSH_RECORD_DIR = orig
             import shutil

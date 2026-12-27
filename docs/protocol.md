@@ -62,6 +62,19 @@ non-persistent sessions. Errors: `429` rate limit / session caps,
 `403` deny-list or user-list rejection, `404` unknown named
 connection / saved entry, `400` validation, `500` spawn failure.
 
+Named connections (Prompt and Ready) accept an optional
+`expected_target` object with the exact `host` (string), `port` (integer)
+and `username` (string) the user chose. The server compares all three
+against the resolved destination, including any fixed login. A mismatch
+returns `409 {"code":"target_changed","error":"connection target changed"}`
+before starting SSH. Malformed objects return `400`. Clients should ask
+the user to review a changed target before connecting again. An omitted
+object keeps the previous behavior.
+
+On a saved card, `connection` is an optional Prompt name for selecting
+the [SSH policy](server-side-connections.md#restrict-mode). The vault
+record determines the destination.
+
 ### POST /api/input
 Body: `session_id`, `data` (UTF-8 keystrokes). Reply:
 `{"ok": bool, "alive": bool, "cursor": int}`. `cursor` is the offset of

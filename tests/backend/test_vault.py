@@ -207,6 +207,38 @@ class TestVaultWrite(unittest.TestCase):
         server._creds_cache_key = (0, 0)
         self.assertEqual(server._load_creds(), payload)
 
+    def test_short_writes_never_publish_a_partial_vault(self):
+        real_write = os.write
+        old = {"version": 1, "vaults": {"old": {}}}
+        new = {"version": 1, "vaults": {"new": {}}}
+        for fail in (True, False):
+            with self.subTest(disk_full=fail):
+                server._save_creds_atomic(old)
+                written = 0
+
+                def short_write(fd, buf, disk_full=fail):
+                    nonlocal written
+                    if written and disk_full:
+                        raise OSError(28, "no space left")
+                    n = real_write(fd, buf[:7])
+                    written += n
+                    return n
+
+                with unittest.mock.patch.object(os, "write", short_write):
+                    if fail:
+                        with self.assertRaises(OSError):
+                            server._save_creds_atomic(new)
+                    else:
+                        server._save_creds_atomic(new)
+                expected = old if fail else new
+                self.assertEqual(server._load_creds(), expected)
+                self.assertEqual(os.listdir(self.tmpdir), [os.path.basename(self.path)])
+                # A subsequent process sees exactly what the cache reported.
+                raw = subprocess.check_output(
+                    [sys.executable, "-c", "import server,json; print(json.dumps(server._load_creds()))"],
+                    cwd=os.path.dirname(server.__file__), timeout=10)
+                self.assertEqual(json.loads(raw), expected)
+
     def test_writer_no_partial_state_after_repeated_writes(self):
         # Write A then B; assert no leftover .tmp files in the dir.
         server._save_creds_atomic({"version": 1, "vaults": {"A": {}}})
@@ -913,6 +945,36 @@ class TestApiConnectSaved(LiveServerCase):
             self.assertEqual(kwargs.get("host"), "h.example.com")
             self.assertEqual(kwargs.get("username"), "u")
             self.assertEqual(kwargs.get("password"), "hunter2")
+
+    @unittest.skipUnless(server.HAS_CRYPTOGRAPHY, "needs cryptography")
+    def test_saved_prompt_uses_current_ssh_policy_including_legacy_hints(self):
+        options = {"StrictHostKeyChecking": "yes", "UserKnownHostsFile": "/test/known_hosts",
+                   "ProxyJump": "hop.example"}
+        profile = {"name": "office", "host": "h.example.com", "username": "u",
+                   "ssh_options": options}
+        other = dict(profile, name="other", ssh_options={"StrictHostKeyChecking": "ask"})
+        path = os.path.join(self.tmpdir, "restricted.json")
+        with open(path, "w") as f:
+            json.dump({"restrict_hosts": True, "connections": [profile, other]}, f)
+        card = {"vault_id": self.VAULT, "conn_id": self.CONN,
+                "vault_key": base64.b64encode(self.key).decode()}
+        data = server._load_creds()
+        data["vaults"][self.VAULT][self.CONN]["ssh_options"] = {"stricthostkeychecking": "no"}
+        server._save_creds_atomic(data)
+        with unittest.mock.patch.dict(os.environ, WEBSH_CONFIG=path), \
+                unittest.mock.patch.object(server, "_config_cache", None), \
+                unittest.mock.patch.object(server, "CONNECT_SETTLE_TIME", 0), \
+                unittest.mock.patch.dict(server.sessions, clear=True), \
+                unittest.mock.patch.object(server, "SSHSession") as spawn:
+            spawn.return_value = unittest.mock.Mock(
+                alive=True, auth_failed=False, tmux_cmd="tmux", is_background=False)
+            for req, policy in (({"connection": "office", "password": "fixture"}, options),
+                                (card, options), (dict(card, connection="deleted"), options),
+                                (dict(card, connection="other"), other["ssh_options"])):
+                with self.subTest(profile=req.get("connection")):
+                    _, status = self._post(req)
+                    self.assertEqual(status, 200)
+                    self.assertEqual(spawn.call_args.kwargs["ssh_options"], policy)
 
     @unittest.skipUnless(server.HAS_CRYPTOGRAPHY, "needs cryptography")
     def test_rebound_host_fails_decrypt(self):

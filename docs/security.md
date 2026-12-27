@@ -65,13 +65,12 @@ use the TCP peer address.
 `X-Forwarded-For` token, so a proxy that appends (the default
 `$proxy_add_x_forwarded_for` recipe in many tutorials) lets a client supply
 their own first token and bypass both per-IP rate limiting and the
-`MAX_SESSIONS_PER_IP` cap. Use one of:
+`MAX_SESSIONS_PER_IP` cap. The server reads only `X-Forwarded-For`
+for this purpose. Configure nginx to supply the client address.
 
 ```nginx
 # nginx — overwrite (good)
 proxy_set_header X-Forwarded-For $remote_addr;
-# OR use X-Real-IP, also overwrite by default:
-proxy_set_header X-Real-IP $remote_addr;
 ```
 
 websh validates the token via `ipaddress.ip_address()` and silently falls
@@ -98,6 +97,21 @@ is not written is worse than a server that does not come up. Under
 the bundled systemd units (`ProtectSystem=strict`) the writable homes
 are `/var/log/websh*` (`LogsDirectory=`) and `/var/lib/websh*`
 (`StateDirectory=`); the same applies to `WEBSH_RECORD_DIR`.
+
+The access log's `sid` field, server session messages and recording
+filenames share a 16-character hexadecimal audit label. A random key
+generated at process start makes the label specific to this server run.
+It cannot authorize an API request. The latency and browser diagnostic
+reports still use their existing eight-character session ID prefix.
+The server omits password length, vault and card IDs and encrypted
+blob lengths from its audit records.
+
+Protect older logs and recordings too. In plain mode some API requests
+carry session IDs or vault identifiers in the query string. Configure
+the front proxy and PHP host to omit query strings from their logs.
+For nginx access logs use `$request_method $uri $server_protocol`
+in place of `$request` and avoid `$request_uri`, `$args` and referrers.
+Check your error logs separately.
 
 ```json
 {"ts":"2026-05-07T12:34:56.789012Z","event":"connect","ip":"203.0.113.7","result":"deny_blocked","target_host":"10.5.6.7","target_user":"root"}
@@ -169,7 +183,7 @@ kernel adjusts the file offset and commits the buffer atomically against
 other `O_APPEND` writers, so concurrent threads do not interleave bytes
 within one record. To keep that guarantee real, every attacker-
 controlled string field is hard-capped before serialisation
-(`target_host` 253, `target_user` 64, `sid` 36, `error` 200, server-
+(`target_host` 253, `target_user` 64, `sid` 16, `error` 200, server-
 controlled status fields 32) and ASCII C0/C1 + Unicode bidi/format
 control codepoints are scrubbed to `?`, so a single record always fits
 in one `write(2)` call and stays safe to view in a terminal.
@@ -319,10 +333,10 @@ avoids; and enable
 `WEBSH_AUTH_HEADER` at startup only — sessions are stamped at creation,
 so flipping it on over a live registry orphans existing sessions
 (deny-by-default, by design). Cross-user probes are recorded in the
-access log as `event=authz_denied` with `auth_user` and the probed
-`sid`. Note the vault endpoints are gated but not per-user scoped —
-header-trust auth gives per-session isolation, not per-user credential
-isolation.
+access log as `event=authz_denied` with `auth_user` and the session's
+audit label. The server refuses to start with both `WEBSH_AUTH_HEADER`
+and `WEBSH_VAULT_ENABLE` enabled because vault entries lack per-user
+ownership. The bundled PHP proxy forwards the client IP only.
 
 Known limitation: persistent tmux **slots** live on the target host
 keyed by slot id; ownership is enforced on websh sessions, while

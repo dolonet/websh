@@ -125,7 +125,7 @@ except ImportError:  # pragma: no cover - exercised by the no-deps CI job
 def _server_knobs():
     """The websh.json "server" object, or {} when absent/broken."""
     path = os.environ.get("WEBSH_CONFIG", "")
-    if not path:
+    if not path or not os.path.isfile(path):
         return {}
     try:
         with open(path, "r") as f:
@@ -152,6 +152,7 @@ _SERVER_KNOBS = _server_knobs()
 # WEBSH_AUTH_HEADER flips authentication semantics and WEBSH_RECORD_DIR
 # is another filesystem write path, so both are env-only as well.
 _ENV_ONLY_KNOBS = frozenset({
+    "WEBSH_CONFIG_REQUIRED",
     "HOST", "TRUSTED_PROXIES", "WEBSH_ACCESS_LOG", "WEBSH_CREDS_PATH",
     "WEBSH_AUTH_HEADER", "WEBSH_RECORD_DIR", "WEBSH_RECORD_INPUT",
     "WEBSH_SEALED_KEY_FILE", "WEBSH_SOCKET"})
@@ -182,6 +183,11 @@ def _knob(name, default):
 def _bool_knob(name):
     """True for 1/true (any case, str or JSON literal)."""
     return str(_knob(name, "")).lower() in ("1", "true")
+
+
+# PHP supplies a default path even on installations without websh.json.
+# Operators relying on the file for access control can require it.
+WEBSH_CONFIG_REQUIRED = _bool_knob("WEBSH_CONFIG_REQUIRED")
 
 
 # Operator opt-in until the client-side PR (PR-C) lands. Default off
@@ -452,7 +458,8 @@ SCAN_PATTERN_THRESHOLD = _int_env("SCAN_PATTERN_THRESHOLD", "0")
 SCAN_PATTERN_WINDOW = _int_env("SCAN_PATTERN_WINDOW", "300")
 
 # Session ID format
-_UUID_RE = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
+_UUID_PATTERN = r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
+_UUID_RE = re.compile('^' + _UUID_PATTERN + '$')
 
 # Persistent-session slot id (used as remote tmux session name `websh-<slot>`).
 # Restricted to characters that are safe both as tmux session names and as
@@ -788,9 +795,26 @@ def _accepts_gzip(header):
     return False
 
 
+# A session id authorizes API calls. Give logs and recordings a stable
+# per-process label that cannot be used as a session id. No registry is
+# needed, even for early auth failures or teardown after registry removal.
+_AUDIT_KEY = os.urandom(16)
+_LOG_UUID_RE = re.compile(_UUID_PATTERN)
+
+
+def _audit_id(sid):
+    return hashlib.blake2s(str(sid).encode(), key=_AUDIT_KEY, digest_size=8).hexdigest()
+
+
+def _redact_log_ids(text):
+    # Also cover a UUID embedded in free text such as an exception or
+    # a diagnostic containing a request URL.
+    return _LOG_UUID_RE.sub(lambda m: _audit_id(m.group()), text)
+
+
 def _log(level, msg):
     ts = datetime.datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
-    sys.stderr.write("{} [{}] {}\n".format(ts, level, msg))
+    sys.stderr.write("{} [{}] {}\n".format(ts, level, _redact_log_ids(msg)))
 
 
 # ─── Access log ─────────────────────────────────────────────────────
@@ -837,7 +861,7 @@ del _v
 _LOG_FIELD_CAPS = {
     "target_host": 253,    # DNS hostname max
     "target_user": 64,     # POSIX login name typical
-    "sid": 36,             # UUID4
+    "sid": 16,             # audit label
     "error": 200,
     "result": 32,
     "event": 32,
@@ -871,6 +895,7 @@ def _sanitize_for_log(value, max_len):
         value = str(value)
     if len(value) > max_len:
         value = value[:max_len]
+    value = _redact_log_ids(value)
     if not any(ord(ch) in _LOG_BAD_CODEPOINTS for ch in value):
         return value
     return "".join("?" if ord(ch) in _LOG_BAD_CODEPOINTS else ch
@@ -892,6 +917,8 @@ def _access_log_emit(event, ip, **fields):
         "ip": _sanitize_for_log(ip or "", _DEFAULT_FIELD_CAP),
     }
     for k, v in fields.items():
+        if k == "sid":
+            v = _audit_id(v)
         if isinstance(v, str):
             cap = _LOG_FIELD_CAPS.get(k, _DEFAULT_FIELD_CAP)
             record[k] = _sanitize_for_log(v, cap)
@@ -1324,13 +1351,13 @@ class _SessionPlaceholder(object):
 
 # ─── Config file ────────────────────────────────────────────────────
 
+_config_lock = Lock()
 _config_cache = None
-_config_mtime = 0
+_config_mtime = None
 # Set by load_config() when WEBSH_REQUIRE_VAULT rejects a websh.json that
 # still carries plaintext credentials. main() turns it into a refusal to
 # start; a rejection that happens LATER (the file was edited while the
-# server runs) is logged once per file version and the config is served
-# as empty until the operator fixes it - never a dead handler thread.
+# server runs) leaves the last good policy in force.
 _config_rejected = None
 
 
@@ -1371,11 +1398,19 @@ _CONFIG_LOCKED = dict(_CONFIG_EMPTY, restrict_hosts=True)
 _config_unusable = None
 
 
-def _normalize_user_list(value):
-    """Accept a list of usernames; return a clean list or None if absent."""
-    if not isinstance(value, list):
-        return None
-    clean = [str(u).strip() for u in value if str(u).strip()]
+def _policy_list(value, field):
+    """Reject the entire policy on a malformed list, including one bad
+    member. Log only the field name, never the supplied value."""
+    if not isinstance(value, list) or any(
+            not isinstance(v, str) or not v.strip() for v in value):
+        raise ValueError("{} must be an array of nonempty strings".format(field))
+    return [v.strip() for v in value]
+
+
+def _normalize_user_list(value, field):
+    clean = _policy_list(value, field)
+    if not all(_valid_username(u) for u in clean):
+        raise ValueError("invalid login in {}".format(field))
     return clean or None
 
 
@@ -1385,21 +1420,19 @@ def _parse_denied_hosts(entries):
     Each entry is treated as IP/CIDR when it parses cleanly via
     ipaddress.ip_network (so "127.0.0.1" becomes /32, "10.0.0.0/8"
     stays /8); otherwise it is stored as a lowercase hostname for
-    exact-match comparison. Empty/invalid entries are skipped silently.
+    exact-match comparison. Reject malformed networks instead of treating
+    them as hostnames that will never match.
     """
     host_set = set()
     net_list = []
-    if not isinstance(entries, list):
-        return frozenset(host_set), tuple(net_list)
-    for entry in entries:
-        if not isinstance(entry, str):
-            continue
-        s = entry.strip()
-        if not s:
-            continue
+    for s in _policy_list(entries, "denied_hosts"):
+        s = _normalize_host(s)
         try:
             net_list.append(ipaddress.ip_network(s, strict=False))
         except ValueError:
+            if (not _valid_host(s) or not _host_key(s)
+                    or re.fullmatch(r"[0-9]+(?:\.[0-9]+){3}", s)):
+                raise ValueError("invalid address in denied_hosts") from None
             host_set.add(_host_key(s))
     return frozenset(host_set), tuple(net_list)
 
@@ -1516,7 +1549,7 @@ def _resolve_host_ips(host):
     return ips
 
 
-def _is_denied_host(host):
+def _is_denied_host(host, cfg=None):
     """Check `host` against the deny-list. Returns (denied, reason).
 
     `host` may be a hostname or an IP literal. We do an exact hostname
@@ -1526,7 +1559,8 @@ def _is_denied_host(host):
     infra by passing a hostname whose A record resolves into a denied
     range.
     """
-    cfg = load_config()
+    if cfg is None:
+        cfg = load_config()
     host_set = cfg.get("denied_host_set") or frozenset()
     net_list = cfg.get("denied_net_list") or ()
     if not host_set and not net_list:
@@ -1563,6 +1597,13 @@ def _deny_probes(ip):
 
 
 def load_config():
+    """Serialize reloads so an earlier reader cannot publish an older
+    snapshot after a newer policy has already gone into effect."""
+    with _config_lock:
+        return _load_config_locked()
+
+
+def _load_config_locked():
     """Load websh.json config with mtime-based caching.
 
     Each connection entry is classified into one of two kinds:
@@ -1577,25 +1618,59 @@ def load_config():
     global _config_cache, _config_mtime, _config_rejected, _config_unusable
     path = os.environ.get("WEBSH_CONFIG", "")
     if not path:
+        if WEBSH_CONFIG_REQUIRED:
+            return _config_fallback("(unset)", "WEBSH_CONFIG_REQUIRED needs WEBSH_CONFIG")
         return _CONFIG_EMPTY
-    if not os.path.isfile(path):
-        return _config_fallback(path, "file not found")
     try:
-        mtime = os.path.getmtime(path)
-        if _config_cache is not None and mtime == _config_mtime:
+        # isfile() also returns False for permission errors. Only a
+        # genuinely missing optional file permits an unconfigured start.
+        try:
+            st = os.stat(path)
+        except FileNotFoundError:
+            if os.path.islink(path):
+                return _config_fallback(path, "dangling symlink")
+            return _config_fallback(path, "file not found")
+        if not stat.S_ISREG(st.st_mode):
+            return _config_fallback(path, "not a regular file")
+        # An atomic replacement can have the same size and timestamp.
+        mtime = (path, st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+        if (_config_cache is not None and _config_unusable is None
+                and mtime == _config_mtime):
             return _config_cache
         with open(path, "r") as f:
             cfg = json.load(f)
+        if not isinstance(cfg, dict):
+            raise ValueError("config must be an object")
+        for field in ("restrict_hosts", "isolate_storage"):
+            if field in cfg and not isinstance(cfg[field], bool):
+                raise ValueError("{} must be a boolean".format(field))
+        denied_host_set, denied_net_list = _parse_denied_hosts(
+            cfg.get("denied_hosts", []))
         conns = cfg.get("connections", [])
-        for c in conns:
+        if not isinstance(conns, list):
+            raise ValueError("connections must be an array")
+        for i, c in enumerate(conns):
+            if not isinstance(c, dict):
+                raise ValueError("connections[{}] must be an object".format(i))
             c.setdefault("name", "")
             c.setdefault("host", "")
             c.setdefault("port", 22)
             c.setdefault("username", "")
+            if not isinstance(c["name"], str):
+                raise ValueError("invalid name in connections[{}]".format(i))
+            if not _valid_host(c["host"]) or not _host_key(c["host"]):
+                raise ValueError("invalid host in connections[{}]".format(i))
+            if type(c["port"]) is not int or not MIN_PORT <= c["port"] <= MAX_PORT:
+                raise ValueError("invalid port in connections[{}]".format(i))
+            if c["username"] != "" and not _valid_username(c["username"]):
+                raise ValueError("invalid username in connections[{}]".format(i))
+            if not isinstance(c.get("ssh_options", {}), dict):
+                raise ValueError("invalid ssh_options in connections[{}]".format(i))
             has_creds = bool(c.get("password")) or bool(c.get("key"))
             c["kind"] = "ready" if has_creds else "prompt"
-            c["allowed_users"] = _normalize_user_list(c.get("allowed_users"))
-            c["denied_users"] = _normalize_user_list(c.get("denied_users"))
+            for field in ("allowed_users", "denied_users"):
+                c[field] = _normalize_user_list(
+                    c.get(field, []), "connections[{}].{}".format(i, field))
 
         flagged = []
         for c in conns:
@@ -1612,12 +1687,10 @@ def load_config():
                 raise _PlaintextCredsRejected(msg)
             _log("WARN", msg)
 
-        denied_host_set, denied_net_list = _parse_denied_hosts(
-            cfg.get("denied_hosts"))
         result = {
             "connections": conns,
-            "restrict_hosts": bool(cfg.get("restrict_hosts", False)),
-            "isolate_storage": bool(cfg.get("isolate_storage", False)),
+            "restrict_hosts": cfg.get("restrict_hosts", False),
+            "isolate_storage": cfg.get("isolate_storage", False),
             "denied_host_set": denied_host_set,
             "denied_net_list": denied_net_list,
             # Raw passthrough; validated field-by-field in config_public.
@@ -1651,7 +1724,7 @@ def _config_fallback(path, reason):
     global _config_unusable
     kept = _config_cache if (_config_cache is not None
                              and _config_cache is not _CONFIG_LOCKED) else None
-    if kept is None and reason == "file not found":
+    if kept is None and reason == "file not found" and not WEBSH_CONFIG_REQUIRED:
         # Never loaded and not there: an install without a config (the
         # PHP shim always passes a default WEBSH_CONFIG path, whether or
         # not the operator created the file). That is "no config", as it
@@ -1817,7 +1890,17 @@ def _save_creds_atomic(data):
         ok = False
         try:
             try:
-                os.write(fd, json.dumps(data, separators=(",", ":")).encode())
+                # A successful write can be short. Never rename a prefix
+                # of the JSON over the only copy of every user's vault.
+                payload = json.dumps(data, separators=(",", ":")).encode()
+                remaining = memoryview(payload)
+                while remaining:
+                    n = os.write(fd, remaining)
+                    if n <= 0:
+                        raise OSError(errno.EIO, "vault write made no progress")
+                    remaining = remaining[n:]
+                if os.fstat(fd).st_size != len(payload):
+                    raise OSError(errno.EIO, "incomplete vault file")
                 os.fsync(fd)
             finally:
                 os.close(fd)
@@ -1970,9 +2053,10 @@ def config_public():
     return out
 
 
-def find_config_connection(name):
+def find_config_connection(name, cfg=None):
     """Find a connection by name in config. Returns full entry with secrets."""
-    cfg = load_config()
+    if cfg is None:
+        cfg = load_config()
     for c in cfg["connections"]:
         if c.get("name", "") == name:
             return c
@@ -1994,7 +2078,7 @@ def _prompt_conn_matches(c, host, port):
             and clamp(c.get("port"), MIN_PORT, MAX_PORT, 22) == port)
 
 
-def find_prompt_connection_by_host(host, port):
+def find_prompt_connection_by_host(host, port, cfg=None):
     """First named `prompt` connection whose (host, port) matches.
 
     A saved vault card carries no `connection` name; under restrict_hosts
@@ -2003,14 +2087,15 @@ def find_prompt_connection_by_host(host, port):
     not matched — they connect with operator-stored credentials, not a
     user's saved card. Returns the entry dict, or None.
     """
-    cfg = load_config()
+    if cfg is None:
+        cfg = load_config()
     for c in cfg["connections"]:
         if _prompt_conn_matches(c, host, port):
             return c
     return None
 
 
-def _resolve_saved_card_connection(host, port, conn_hint):
+def _resolve_saved_card_connection(host, port, conn_hint, cfg=None):
     """Pick the prompt connection that governs a saved card's (host, port).
 
     `conn_hint` is the connection name the client stamped on the card at save
@@ -2020,17 +2105,22 @@ def _resolve_saved_card_connection(host, port, conn_hint):
     different allowed_users). A hint naming a connection on a *different*
     host:port is ignored: it can never select a policy for a target the card
     does not actually address, so it cannot escalate past restrict_hosts or a
-    connection's denied_users. Falls back to the first host:port match for
-    legacy cards (saved before name tagging) and for stale/deleted hints.
+    connection's denied_users. In restricted mode only, fall back to the
+    first host:port match for legacy cards and stale/deleted hints. In
+    open mode a manual card must not inherit a profile by address alone.
     """
+    if cfg is None:
+        cfg = load_config()
     if conn_hint:
-        entry = find_config_connection(conn_hint)
+        entry = find_config_connection(conn_hint, cfg)
         if entry is not None and _prompt_conn_matches(entry, host, port):
             return entry
-    return find_prompt_connection_by_host(host, port)
+    if cfg["restrict_hosts"]:
+        return find_prompt_connection_by_host(host, port, cfg)
+    return None
 
 
-def is_host_allowed(host, port, username):
+def is_host_allowed(host, port, username, cfg=None):
     """Manual-connect gate.
 
     Two layers:
@@ -2048,10 +2138,11 @@ def is_host_allowed(host, port, username):
     The (port, username) arguments are kept for forward compatibility —
     the enforcement site passes them in unchanged.
     """
-    cfg = load_config()
+    if cfg is None:
+        cfg = load_config()
     if cfg["restrict_hosts"]:
         return False
-    denied, reason = _is_denied_host(host)
+    denied, reason = _is_denied_host(host, cfg)
     if denied:
         _log("INFO", "deny-list block: host={} reason={}".format(host, reason))
         return False
@@ -2077,39 +2168,37 @@ def check_prompt_user(entry, username):
     return True, None
 
 
-def authorize_target(host, port, username, is_saved, conn_hint=None):
-    """Authorize a connect that is not a fully-vetted named connection.
+def _target_policy(cfg, host, port, username, is_saved, conn_hint):
+    """Return (allowed, error, Prompt profile) for a card or manual POST.
 
-    Connects made through a named connection are vetted separately
-    (find_config_connection + check_prompt_user). This gate covers the
-    other two shapes:
-
-      * Saved vault card (is_saved): under restrict_hosts it is as
-        legitimate as the named connection whose host:port it targets.
-        Authorize it that way — a fixed-username connection pins the user;
-        an open one runs check_prompt_user. `conn_hint` (the connection
-        name the card was saved from) only disambiguates among connections
-        matching the card's host:port; see _resolve_saved_card_connection
-        for why it cannot escalate. With restrict_hosts off the card is
-        gated by the deny-list, like a manual connect.
-      * Free-form manual POST: allowed only when is_host_allowed() says
-        so (restrict_hosts off and the host is not deny-listed).
-
-    Returns (True, None) when allowed, else (False, error_message).
+    Check the destination, user and SSH policy against ONE config snapshot.
+    A saved card never bypasses the open-mode deny-list, even when it
+    carries a matching name. Only a permitted Prompt can supply SSH options.
     """
-    if is_saved and load_config()["restrict_hosts"]:
-        named = _resolve_saved_card_connection(host, port, conn_hint)
-        if named is None:
-            return False, "connections to this host are not allowed"
-        fixed_user = named.get("username", "")
-        if fixed_user:
-            if username == fixed_user:
-                return True, None
-            return False, "username is not allowed on this connection"
-        return check_prompt_user(named, username)
-    if not is_host_allowed(host, port, username):
-        return False, "connections to this host are not allowed"
-    return True, None
+    if not cfg["restrict_hosts"] and not is_host_allowed(host, port, username, cfg):
+        return False, "connections to this host are not allowed", None
+    named = (_resolve_saved_card_connection(host, port, conn_hint, cfg)
+             if is_saved else None)
+    if named is None:
+        if cfg["restrict_hosts"]:
+            return False, "connections to this host are not allowed", None
+        return True, None, None
+    fixed_user = named.get("username", "")
+    if fixed_user:
+        if username != fixed_user:
+            return False, "username is not allowed on this connection", None
+    else:
+        ok, err = check_prompt_user(named, username)
+        if not ok:
+            return False, err, None
+    return True, None, named
+
+
+def authorize_target(host, port, username, is_saved, conn_hint=None):
+    """The allow/deny-only view of the same manual and saved-card gate."""
+    ok, err, _ = _target_policy(load_config(), host, port, username,
+                                is_saved, conn_hint)
+    return ok, err
 
 
 # ─── Validation ──────────────────────────────────────────────────────
@@ -2315,7 +2404,7 @@ class SSHSession(object):
             _log("WARN", ("session {}: dropped ssh_options not in allow-list: "
                           "{} — edit websh.json to remove or use the system "
                           "ssh_config on the websh host").format(
-                session_id, ", ".join(sorted(_ssh_opts_dropped))))
+                _audit_id(session_id), ", ".join(sorted(_ssh_opts_dropped))))
         self.persistent = bool(persistent and slot_id)
         self.slot_id = slot_id if self.persistent else None
         self.tmux_cmd = tmux_cmd if _TMUX_CMD_RE.match(tmux_cmd or "") else "tmux"
@@ -2520,16 +2609,13 @@ class SSHSession(object):
         if not WEBSH_RECORD_DIR:
             return
         try:
-            # 0700 + explicit chmod (makedirs mode is ignored for an
-            # existing dir): the FILENAME carries the live session id —
-            # the API's only bearer credential — so a world-listable
-            # directory would let any local user hijack sessions.
+            # Keep even an existing directory private: recordings can
+            # contain sensitive output, including old files named by SID.
             os.makedirs(WEBSH_RECORD_DIR, mode=0o700, exist_ok=True)
             os.chmod(WEBSH_RECORD_DIR, 0o700)
-            name = "%s-%s.cast" % (time.strftime("%Y%m%d-%H%M%S"), self.id)
+            name = "%s-%s.cast" % (time.strftime("%Y%m%d-%H%M%S"), _audit_id(self.id))
             path = os.path.join(WEBSH_RECORD_DIR, name)
-            # O_EXCL: the sid is unique, so a collision means something
-            # is impersonating the path — refuse rather than truncate.
+            # O_EXCL: never truncate an existing recording on a collision.
             fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             # Line-buffered so a crash loses at most one event and the
             # file can be live-tailed, matching asciinema's behavior.
@@ -2552,7 +2638,7 @@ class SSHSession(object):
             }) + "\n")
         except Exception as e:
             _log("WARN", "session {} recording disabled: {}".format(
-                self.id, e))
+                _audit_id(self.id), e))
             self._rec = None
 
     def _record(self, kind, text):
@@ -2586,10 +2672,10 @@ class SSHSession(object):
                     self._rec = None
                     f.close()
                     _log("WARN", "session {} recording capped at {} bytes"
-                         .format(self.id, WEBSH_RECORD_MAX_BYTES))
+                         .format(_audit_id(self.id), WEBSH_RECORD_MAX_BYTES))
         except Exception as e:
             _log("WARN", "session {} recording stopped: {}".format(
-                self.id, e))
+                _audit_id(self.id), e))
             self._rec = None
 
     def _rec_close(self):
@@ -2663,8 +2749,8 @@ class SSHSession(object):
                                          (self._password + "\n").encode())
                             except OSError:
                                 break
-                            _log("INFO", "session {} auto-typed password ({} chars){}".format(
-                                self.id, len(self._password),
+                            _log("INFO", "session {} auto-typed password{}".format(
+                                _audit_id(self.id),
                                 " [bg]" if self.is_background else ""))
                             self._password_sent = True
                             self._password = None
@@ -2694,7 +2780,7 @@ class SSHSession(object):
                         if fail:
                             self.auth_failed = True
                             _log("INFO", "session {} auth failed{}".format(
-                                self.id,
+                                _audit_id(self.id),
                                 " [bg]" if self.is_background else ""))
                             # The connect record said result=ok (ssh
                             # spawned); this is the event fail2ban and an
@@ -2783,7 +2869,7 @@ class SSHSession(object):
                 if any(p in tail for p in AUTH_FAIL_PATTERNS):
                     self.auth_failed = True
                     _log("INFO", "session {} auth failed (exit 255){}".format(
-                        self.id,
+                        _audit_id(self.id),
                         " [bg]" if self.is_background else ""))
 
             # Append terminal reset so the frontend restores normal screen
@@ -3129,7 +3215,7 @@ class SSHSession(object):
         self._password = None
         self._pw_buf = b""
         _log("INFO", "session {} password auto-type disarmed: {}".format(
-            self.id, why))
+            _audit_id(self.id), why))
 
     def write(self, data):
         """Send input to SSH process."""
@@ -3262,7 +3348,7 @@ class SSHSession(object):
                 )
                 if result.returncode == 0:
                     _log("INFO", "session {} tmux kill-session {} via mux ok"
-                         .format(self.id, target_name))
+                         .format(_audit_id(self.id), target_name))
                     return
             except (OSError, subprocess.SubprocessError):
                 pass
@@ -4158,13 +4244,13 @@ def cleanup():
         for sid in [sid for sid, s in sessions.items() if s.is_expired()]:
             expired.append((sid, sessions.pop(sid)))
     for sid, s in expired:
-        _log("INFO", "session {} expired, cleaning up".format(sid))
+        _log("INFO", "session {} expired, cleaning up".format(_audit_id(sid)))
         # Isolate each close so one wedged teardown can't skip the rest of
         # the batch (the session is already out of the registry regardless).
         try:
             s.close()
         except Exception as e:
-            _log("WARN", "session {} close failed: {}".format(sid, e))
+            _log("WARN", "session {} close failed: {}".format(_audit_id(sid), e))
     # Prune stale per-IP entries to prevent unbounded memory growth.
     # Without this the dicts grow proportionally to attacker activity and
     # never shrink — the worst possible scaling profile for a long-running
@@ -5321,10 +5407,9 @@ class Handler(BaseHTTPRequestHandler):
             new_data = {"version": _CREDS_SCHEMA_VERSION, "vaults": new_vaults}
             _save_creds_atomic(new_data)
 
-        _access_log_emit("save", self._client_ip(),
-                         result="ok", vault_id=vault_id, conn_id=conn_id,
+        _access_log_emit("save", self._client_ip(), result="ok",
                          target_host=host, target_user=username,
-                         target_port=port, iv_len=len(iv), ct_len=len(ct))
+                         target_port=port)
         self._json({})
 
     def _delete_credential(self):
@@ -5365,8 +5450,7 @@ class Handler(BaseHTTPRequestHandler):
             new_data = {"version": _CREDS_SCHEMA_VERSION,
                         "vaults": new_vaults}
             _save_creds_atomic(new_data)
-        _access_log_emit("save_delete", self._client_ip(),
-                         result="ok", vault_id=vault_id, conn_id=conn_id)
+        _access_log_emit("save_delete", self._client_ip(), result="ok")
         # 204 No Content
         self.send_response(204)
         self.end_headers()
@@ -5446,8 +5530,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             rec = data.get("vaults", {}).get(sv_vault, {}).get(sv_conn)
             if rec is None:
-                _access_log_emit("connect", ip, result="cred_not_found",
-                                 vault_id=sv_vault, conn_id=sv_conn)
+                _access_log_emit("connect", ip, result="cred_not_found")
                 self._json({"error": "saved entry not found"}, 404)
                 return
             try:
@@ -5460,9 +5543,7 @@ class Handler(BaseHTTPRequestHandler):
                         rec.get("host"), rec.get("port", 22),
                         rec.get("username")))
             except InvalidTag:
-                _access_log_emit("connect", ip,
-                                 result="cred_decrypt_failed",
-                                 vault_id=sv_vault, conn_id=sv_conn)
+                _access_log_emit("connect", ip, result="cred_decrypt_failed")
                 # 400 not 401 — avoid upstream auth re-prompt loops.
                 self._json({"error": "vault_decrypt_failed"}, 400)
                 return
@@ -5535,10 +5616,28 @@ class Handler(BaseHTTPRequestHandler):
             host = entry.get("host", "")
             port = clamp(entry.get("port"), MIN_PORT, MAX_PORT, 22)
             ssh_options = entry.get("ssh_options", {})
+            fixed_user = entry.get("username", "")
+            username = fixed_user
+            if entry.get("kind") == "prompt" and not fixed_user:
+                username = body.get("username", "").strip()
+            # A profile can be edited between /config and /connect, or
+            # while a pane is open. Check the target the visitor saw
+            # before using any credentials. Old clients omit this guard.
+            if "expected_target" in body:
+                expected = body["expected_target"]
+                if (not isinstance(expected, dict)
+                        or not isinstance(expected.get("host"), str)
+                        or type(expected.get("port")) is not int
+                        or not isinstance(expected.get("username"), str)):
+                    self._json({"error": "invalid expected_target"}, 400)
+                    return
+                if (expected["host"] != host or expected["port"] != port
+                        or expected["username"] != username):
+                    self._json({"error": "connection target changed",
+                                "code": "target_changed"}, 409)
+                    return
             if entry.get("kind") == "prompt":
                 # User supplies credentials at connect time.
-                fixed_user = entry.get("username", "")
-                username = fixed_user or body.get("username", "").strip()
                 password = body.get("password", "")
                 key = body.get("key", "")
                 if not username:
@@ -5553,7 +5652,6 @@ class Handler(BaseHTTPRequestHandler):
                         self._json({"error": err}, 403)
                         return
             else:
-                username = entry.get("username", "")
                 password = entry.get("password", "")
                 key = entry.get("key", "")
         else:
@@ -5576,14 +5674,14 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         # A saved vault card or a free-form manual POST must pass
-        # authorize_target() (named connections were vetted above). A saved
+        # _target_policy() (named connections were vetted above). A saved
         # card may carry the `connection` name it was saved from — passed as
         # a disambiguation hint only; is_saved still routes it here, so a
         # card cannot skip the gate by also setting `connection`.
         if is_saved or not conn_name:
-            conn_hint = conn_name if is_saved else None
-            ok, deny_err = authorize_target(host, port, username, is_saved,
-                                            conn_hint=conn_hint)
+            cfg = load_config()
+            ok, deny_err, profile = _target_policy(
+                cfg, host, port, username, is_saved, conn_name)
             if not ok:
                 _access_log_emit("connect", ip, result="deny_blocked",
                                  target_host=host, target_user=username)
@@ -5595,7 +5693,6 @@ class Handler(BaseHTTPRequestHandler):
                 # restrict_hosts still does NOT (the deny_blocked record
                 # still surfaces it); the detector keys on distinct hosts,
                 # so one honest broken card never trips it, only a sweep does.
-                cfg = load_config()
                 if ((not cfg["restrict_hosts"] or is_saved)
                         and _record_deny_for_scan(ip, host)):
                     # Separate scan_pattern record so fail2ban can ban on
@@ -5604,6 +5701,11 @@ class Handler(BaseHTTPRequestHandler):
                                      target_host=host, target_user=username)
                 self._json({"error": deny_err}, 403)
                 return
+            if profile is not None:
+                # The card stores credentials, not operator policy. Never
+                # merge client options: SSH option names are case-insensitive
+                # and the first occurrence of several options wins.
+                ssh_options = profile.get("ssh_options", {})
 
         # Check session limits and reserve a counted slot atomically.
         # Per-IP cap (if enabled) runs first so a single abuser cannot
@@ -5689,8 +5791,8 @@ class Handler(BaseHTTPRequestHandler):
 
             time.sleep(CONNECT_SETTLE_TIME)
             _log("INFO", "new session {} for {}@{}:{}{}".format(
-                sid, username, host, port,
-                " [persistent slot=" + slot_id + "]" if persistent else ""))
+                _audit_id(sid), username, host, port,
+                " [persistent]" if persistent else ""))
             # NOT forgiven here: "ssh spawned" is not "authenticated". A
             # scanner interleaving one connect to any non-denied host
             # (auth failing is fine) used to reset its own counter. The
@@ -6481,7 +6583,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if not ok:
             _log("WARN", "upload failed sid={} path={} err={}".format(
-                sid, rel_path, err))
+                _audit_id(sid), rel_path, err))
             _access_log_emit("upload", self._client_ip(), sid=sid,
                              target_host=host_for_log, path=rel_path,
                              bytes=length, result="error", error=err)
@@ -6815,7 +6917,7 @@ class Handler(BaseHTTPRequestHandler):
         except TimeoutError:
             _kill_reap(proc)
             _log("WARN", "download header timeout sid={} path={}".format(
-                sid, path))
+                _audit_id(sid), path))
             self._json({"error": "download timeout"}, 504)
             return
         except Exception:
@@ -6866,7 +6968,7 @@ class Handler(BaseHTTPRequestHandler):
             while True:
                 if not _wait_fd(out_fd, TRANSFER_IDLE_TIMEOUT):
                     _log("WARN", "download stalled {}s, aborting sid={} "
-                         "path={}".format(TRANSFER_IDLE_TIMEOUT, sid, path))
+                         "path={}".format(TRANSFER_IDLE_TIMEOUT, _audit_id(sid), path))
                     result = "timeout"
                     proc.kill()
                     break
@@ -6895,7 +6997,7 @@ class Handler(BaseHTTPRequestHandler):
                 # download, which is the right outcome for an over-cap file.
                 if sent > MAX_DOWNLOAD_SIZE:
                     _log("WARN", "download exceeded MAX_DOWNLOAD_SIZE, "
-                         "aborting sid={} path={}".format(sid, path))
+                         "aborting sid={} path={}".format(_audit_id(sid), path))
                     result = "over_cap"
                     proc.kill()
                     break
@@ -7369,7 +7471,7 @@ def _close_all_sessions():
             s.close()
         except Exception as e:
             _log("WARN", "shutdown: session {} close failed: {}".format(
-                getattr(s, "id", "?"), e))
+                _audit_id(getattr(s, "id", "?")), e))
 
 
 def main():
@@ -7395,7 +7497,7 @@ def main():
     if _config_rejected:
         _log("ERROR", "refusing to start: " + _config_rejected)
         raise SystemExit(1)
-    if _config_unusable and _config_unusable != "file not found":
+    if _config_unusable and (WEBSH_CONFIG_REQUIRED or _config_unusable != "file not found"):
         # A config that is named but can't be loaded at startup has no
         # earlier good version to fall back on: say so loudly instead of
         # serving a locked (or, before, a wide-open) proxy.
