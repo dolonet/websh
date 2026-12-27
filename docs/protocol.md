@@ -217,7 +217,11 @@ allow-list as connect). Reply `{"ok": true, "applied": [names]}`.
 
 All side-channel endpoints (`upload*`, `ls`, `rm`, `mkdir`, `mv`,
 `download`, `tmux_capture`, `tmux_options`) share a per-IP rate limit →
-`429 {"error": "rate_limited"}`.
+`429 {"error": "rate_limited", "code": "rate_limited"}`. Once the shared
+limit is exhausted, `upload_finalize` and `upload_cancel` each have
+their own reserve per IP, up to 24 calls per window or the configured
+`SIDE_CHANNEL_RATE_MAX`, whichever is lower. The last upload piece
+and concurrent directory listings cannot consume those reserves.
 
 ### POST /api/upload?session_id=&path=
 Raw request body = file bytes (`Content-Length` required, capped by
@@ -273,22 +277,34 @@ the size the server reports, and remembers that for the browser for
 `api.php` keeps the piece's content type.
 
 ### POST /api/upload_finalize
-Body: `session_id`, `tmp`, `final`, optional `dir`. Moves `$HOME/<tmp>`
-to its destination with collision auto-increment (`a.txt` → `a(1).txt`).
-
-`dir` is an absolute remote path — the directory the client wants the
-file in, normally the one its file browser is showing. Same validation
-as `rm`/`mkdir`/`mv`: absolute, no NUL, ≤ 4096 bytes, not bare `/`s →
-`400 {"error": "invalid dir"}`. It confers no access the session does
-not already have; the same user could `mv` there from their shell. A
-placement is audited as an `upload_place` access-log event carrying the
+Body: `session_id`, `tmp`, `final`, optional `dir` or `home`. Moves
+`$HOME/<tmp>` over the SSH side channel with collision auto-increment
+(`a.txt` → `a(1).txt`). The `upload_place` access-log event records the
 final path (the `upload` event only sees the staging name in `$HOME`).
 
-Without `dir` the destination is the foreground tmux pane's cwd, which
-only a tmux-backed session can resolve: others get
-`{"ok": false, "non_persistent": true}` and the client falls back to a
-foreground `mv`. With `dir` no tmux is involved, so the move is
-keystroke-free for every session.
+- `dir` selects an absolute remote path on any pane, normally the
+  directory the file browser is showing. It can include the root
+  directory and is limited to 4096 characters with no NUL. An invalid
+  path gives `400 {"error": "invalid dir"}`.
+- `home: true` selects the remote user's `$HOME`. The flag must be a
+  boolean and defaults to false. A non-boolean or a request combining
+  `home: true` with `dir` gives `400 {"error": "invalid home"}`.
+- With neither destination, the server resolves the foreground tmux
+  pane's current directory. A short-lived session still gets
+  `{"ok": false, "non_persistent": true}` for compatibility.
+
+The browser binds the upload queue, placement and cleanup to the
+original session. It retries placement only on an explicit
+before-execution refusal (`rate_limited`, `busy` or `restarting`).
+After an ambiguous reply, check the destination and the staging path
+before trying again. Cancellation cannot safely remove the temporary
+file while a move may already be running.
+
+On a short-lived pane without a selected folder the browser sends
+`home: true`. Older servers ignore the flag and return
+`non_persistent`. The browser then displays the temporary path
+`$HOME/<tmp>` for manual renaming. Uploads never send terminal input,
+even when the keyboard queue is empty.
 
 Reply `{"ok": true, "path": abs}`. Failures carry the remote's own
 reason with a matching status: `404` for a missing directory, `403` for
@@ -366,12 +382,36 @@ directory; `403` permission denied / operation not permitted /
 read-only file system; `400` name too long; `502` anything else (ssh
 or side-channel failure).
 
-### GET /api/download?session_id=&path=
-Streams the file as `application/octet-stream` with
-`Content-Disposition` (and `Content-Length` when the remote size is
-known). Errors before the first byte are JSON (`404`-ish shapes,
-`413` over `MAX_DOWNLOAD_SIZE`); an over-cap mid-stream download is
-aborted (truncated body).
+### GET /api/download?session_id=&path=[&framed=1]
+Before the stream starts, errors are JSON (`404` for a missing file,
+`413` over `MAX_DOWNLOAD_SIZE`). Crossing the cap mid-stream aborts
+the transfer.
+
+When `/api/config` advertises `"download_framed": true`, the browser
+requests `&framed=1`. A successful response starts with HTTP 200 and
+`Content-Type: application/x-websh-download-v1`. The binary body uses
+unsigned, big-endian integers and has no HTTP length requirement.
+
+1. An 8-byte expected file size. All bits set means unknown, including
+   hosts where stat reports zero for a nonempty system file.
+2. Zero or more data records. Each has a 4-byte length (1–262144) and
+   exactly that many file bytes.
+3. A 4-byte zero followed by the 8-byte count of file bytes written.
+   The server sends this only after SSH exits successfully and the
+   size matches, if known. The HTTP body ends here. Sealed mode also
+   requires its authenticated end frame.
+
+The client checks both counts, rejects missing or trailing data and
+saves only payload bytes. This detects growth and truncation, but a
+same-size edit during transfer can still change the contents. PHP
+passes the headers and body through unchanged.
+
+Without `framed=1` the legacy response remains
+`application/octet-stream` with `Content-Disposition` and, when known,
+`Content-Length`. For an old server the client checks this length.
+If absent, it offers the received bytes with an explicit warning that
+the download may be incomplete. Legacy responses cannot communicate
+a late SSH failure after all advertised bytes arrived.
 
 ## Vault endpoints (encrypted saved credentials)
 
@@ -398,7 +438,8 @@ Public configuration for the client. Reply: `{"connections": [...],
 int, "version": str, "proto": int, "vault_enabled": bool}`
 (connection entries carry no secrets; deployments may extend this with
 additive fields). Also `"upload_chunks": true`, `"upload_text": true`
-(upload pieces may be `{"b64": ...}` JSON, see `POST /api/upload`) and
+(upload pieces may be `{"b64": ...}` JSON, see `POST /api/upload`),
+`"download_framed": true` (see `GET /api/download`) and
 `"sealed": {"available": bool, "identity": "<fingerprint>"|null}` -
 whether this server can open a [sealed channel](#sealed-channel) (it
 can iff `cryptography` imports and its identity key loads) and the
@@ -473,7 +514,7 @@ network). The page's interval can be shortened for tests with
 See [Sealed channel](#sealed-channel) below.
 
 ### GET /api/ping
-Liveness (also used by the PHP shim's auto-start probe). Reply:
+Liveness. Reply:
 `{"ok": true, "version": str, "proto": int}`.
 
 ## Static files
@@ -578,7 +619,7 @@ An outer non-200 reply is unverified transport information. A proxy can
 replace a successfully executed request's reply with a 410 or a busy 503,
 so neither proves non-execution. Read-only GET calls and the explicitly
 read-only POST `output_many` may reopen a lost channel and retry once.
-Intentional cancellation of a shared output batch or GET `ls` leaves
+Intentional cancellation of a shared output batch, GET `ls` or GET `download` leaves
 its healthy channel usable; abort-shaped network errors without an
 aborted caller signal still fail verification normally.
 The sealed fetch boundary never resends any other POST after an

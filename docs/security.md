@@ -137,7 +137,7 @@ Other events:
 | `event` | When |
 |---|---|
 | `auth_failed` | The read loop saw ssh reject the credentials (or re-prompt) after the auto-typed password. Fields: `sid`, `target_host`, `target_user`. This — not `connect result=ok` — is the brute-force signal: every password attempt relayed through websh produces one. |
-| `upload`, `download` | One record per transfer with `path` and `bytes`; download `result` is `ok`, `partial` (known size not reached), `over_cap`, `timeout` or `client_gone`. |
+| `upload`, `download` | One record per transfer with `path` and `bytes`; download `result` is `ok`, `partial` (known size changed), `ssh_error` (nonzero exit), `over_cap`, `timeout` or `client_gone`. Download bytes count only payload records written successfully. |
 | `rm`, `mkdir`, `mv` | Every file-browser mutation, on both outcomes (`result` `ok`/`error`, plus `error`). These are keystroke-free, so they appear in neither the session recording nor the scrollback — the access log is their only audit surface. `mv` carries `name`. |
 | `client_lat` | A page's latency report (see [Latency reports](#latency-reports)): `result` `ok` or `rate_limited`; nothing else. |
 | `save` | Vault write, with `target_host` / `target_user` / `target_port` of the entry (so a re-bound or mass-created entry is visible). |
@@ -301,9 +301,8 @@ WEBSH_AUTH_HEADER=Remote-User
 
 and websh enforces what the proxy established:
 
-- every request **except `/api/ping`** (docker healthchecks, the PHP
-  shim's auto-start probe) requires the header → `401` otherwise —
-  including the static files;
+- every request **except `/api/ping`** (used for health checks)
+  requires the header → `401` otherwise, including the static files;
 - the header is read **only from `TRUSTED_PROXIES` peers** — the same
   trust rule as `X-Forwarded-For` — so a client that reaches the
   backend directly cannot mint identities and is simply

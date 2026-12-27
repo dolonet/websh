@@ -96,7 +96,10 @@ json_ok() {
     || fail "$1: response is not clean JSON" "$2"
 }
 
-# 1. ping proxies through (and proves ensure_backend saw a live backend).
+# 1. Count only requests made after readiness. One explicit ping should be
+# the only one through the normal, upload, download and stream paths.
+pings=$(grep -c '^GET /api/ping$' "$STUB_OUT")
+[ "$pings" -ge 1 ] || fail "stub did not observe readiness ping" "$pings"
 r=$(curl -fsS "http://127.0.0.1:$PHP_PORT/api.php?action=ping")
 echo "$r" | grep -q '"ok"' || fail "ping not proxied" "$r"
 json_ok ping "$r"
@@ -166,11 +169,17 @@ json_ok download "$r"
 r=$(curl -fsS "http://127.0.0.1:$PHP_PORT/api.php?action=stream&session_id=s1")
 echo "$r" | grep -q '"path": "/api/stream"' || fail "stream path" "$r"
 json_ok stream "$r"
+after=$(grep -c '^GET /api/ping$' "$STUB_OUT")
+[ "$after" -eq "$((pings + 1))" ] \
+  || fail "ready backend received redundant pings" "$((after - pings)) pings for one explicit ping"
 
 # 8. Auto-start, end to end: with no WEBSH_SOCKET, api.php starts the
 #    real server.py on websh.sock next to websh.json (two levels up, in
 #    the documented layout), owner-only, and the backend opens no TCP
 #    port.
+# Keep the socket parent private even under a developer's umask 0002.
+# The separate shared-directory refusal fixture below stays world-writable.
+mkdir -m 700 "$WORK/site"
 mkdir -p "$WORK/site/www/console"
 cp api.php "$WORK/site/www/console/"
 cp server.py "$WORK/site/www/console/backend.py"

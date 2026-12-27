@@ -3,6 +3,33 @@ import os from 'node:os';
 import path from 'node:path';
 import {cfg,until} from '../lib.mjs';
 export const meta={about:'private SSH directory listing: large directories and safe hover prefetch',ssh:true,local:true,isolatedSsh:true};
+// Run inside the page. A cheap row per name keeps Find and Tab working,
+// but offscreen buttons, icons and checkboxes should be released.
+async function exerciseLargeListing() {
+ const list=document.getElementById('fbList'),filter=document.getElementById('fbFilter');
+ const row=name=>list.querySelector('[data-name="'+name+'"]');
+ const frame=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve())));
+ const first='file-00000',last='file-02499',middle='file-01234';
+ const large=()=>list.querySelectorAll('*').length;
+ const counts=[large()];
+ row(first).querySelector('.fb-ck').click();
+ filter.focus();
+ list.scrollTop=list.scrollHeight;await frame();
+ counts.push(large());
+ const releasedTop=!row('file-00001').querySelector('.fb-ck');
+ row(last).querySelector('.fb-ck').click();
+ filter.focus();
+ list.scrollTop=0;await frame();
+ counts.push(large());
+ const releasedEnd=!row('file-02498').querySelector('.fb-ck');
+ const selected=row(first).querySelector('.fb-ck').checked &&
+   fbSelected('f').map(item=>item.name).join() === [first,last].join();
+ filter.value=middle;filter.dispatchEvent(new Event('input',{bubbles:true}));await frame();
+ const filtered=fbSelected().length===0 && row(middle).querySelector('[data-fb-ren]')?.getAttribute('aria-label')==='Rename '+middle;
+ filter.value='';filter.dispatchEvent(new Event('input',{bubbles:true}));await frame();
+ return {counts,releasedTop,releasedEnd,selected,filtered};
+}
+
 export async function run({b,t}) {
  if(cfg.host!=='127.0.0.1'||!process.env.WEBSH_HOST_NETNS||fs.readlinkSync('/proc/self/ns/net')===process.env.WEBSH_HOST_NETNS)throw Error('private network fixture required');
  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'websh-file-startup-'));
@@ -21,6 +48,12 @@ export async function run({b,t}) {
     const count=await b.ev("[...document.querySelectorAll('#fbList .fb-row')].filter(e=>e.dataset.name!=='..').length");
     t.ok(done>=0&&count===n,`${n} files open${round}: ${elapsed} ms, rows=${count}`);
     if(n===2500)t.ok(elapsed<3000, '2500 entries are usable within 3 seconds on the private local SSH fixture');
+    if(n===2500&&round===1&&done>=0&&count===n){
+      const state=await b.ev(`(${exerciseLargeListing.toString()})()`);
+      t.ok(state.counts.every(n=>n<12000)&&state.releasedTop&&state.releasedEnd,
+           `large listing releases offscreen controls, DOM sizes ${state.counts.join('/')}`);
+      t.ok(state.selected&&state.filtered,'scroll restores both picks and filter exposes the correct file');
+    }
     await b.ev('closeFb()');
    }
   }

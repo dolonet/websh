@@ -771,9 +771,8 @@ class TestFinalizeUpload(unittest.TestCase):
         return s
 
     def test_non_persistent_returns_signal(self):
-        # Caller relies on the literal "non-persistent" string to know
-        # it should fall back to the foreground-mv path. Test guards
-        # the exact return value so a typo doesn't break that contract.
+        # A request without an explicit destination or home flag keeps
+        # the legacy result. The HTTP handler recognizes this literal.
         s = self._fake_session(persistent=False)
         ok, msg = s.finalize_upload("tmp", "final.txt")
         self.assertFalse(ok)
@@ -1248,9 +1247,9 @@ class TestUploadFinalizeHTTPDispatch(LiveServerCase):
                     server.sessions.pop(sid, None)
 
     def test_finalize_non_persistent_returns_200_with_flag(self):
-        # The client uses non_persistent: true to know it should fall
-        # back to its foreground-mv path. This must NOT be a 502 — the
-        # client treats 502 as a hard failure.
+        # Legacy servers signal that they could not place the staged
+        # file. The client can name it in the home folder and leave the
+        # terminal untouched. A 502 would make the outcome ambiguous.
         sid = str(uuid.uuid4())
         class FakeSession:
             persistent = False
@@ -2497,7 +2496,7 @@ class TestUploadRenameCollision(unittest.TestCase):
     from the original name, not strip a "(...)" suffix — which mangled real
     names containing parentheses (report(final) -> report(1))."""
 
-    # The exact fixed loop emitted by finalize_upload / makeUploadMvCmd.
+    # The exact fixed loop emitted by finalize_upload.
     _LOOP = ('cd "$1"; f="$2"; '
              'o="$f"; n=1; while [ -e "$f" ]; do f="$o($n)"; n=$((n+1)); done; '
              'printf %s "$f"')
@@ -2575,19 +2574,53 @@ class TestTmuxCapture(unittest.TestCase):
         except Exception:
             pass
 
-    def _run_with(self, stdout, returncode=0):
+    def _run_with(self, stdout, returncode=0, repeat=0, stderr=b""):
+        # Keep the actual command builder and exercise real OS pipes. A
+        # local child models long lines and diagnostics without ssh/tmux.
+        session = self._fake_session()
+        argv = session._mux_argv
         seen = {}
-        def fake_run(cmd, **kw):
-            seen["cmd"] = cmd
-            class R:
-                pass
-            R.returncode = returncode
-            R.stdout = stdout
-            R.stderr = b""
-            return R()
-        with unittest.mock.patch.object(server.subprocess, "run", fake_run):
-            data, err = self._fake_session().tmux_capture()
+
+        def local_argv(remote):
+            seen["cmd"] = argv(remote)
+            writer = ("import sys\n"
+                      f"for _ in range({repeat}):\n"
+                      "    sys.stdout.buffer.write(b'x' * 65536)\n"
+                      "    sys.stderr.buffer.write(b'y' * 65536)\n"
+                      f"sys.stderr.buffer.write({stderr!r})\n"
+                      f"sys.stdout.buffer.write({stdout!r})\n"
+                      f"sys.exit({returncode})")
+            return [sys.executable, "-I", "-c", writer]
+
+        with unittest.mock.patch.object(session, "_mux_argv", local_argv):
+            data, err = session.tmux_capture()
         return data, err, seen.get("cmd")
+
+    @unittest.mock.patch.object(server, "MAX_TMUX_CAPTURE_BYTES", 65537)
+    def test_capture_memory_is_bounded_while_draining_both_pipes(self):
+        import tracemalloc
+        # The child emits 4 MiB on each stream. A limit applied only after
+        # communicate() would return the correct tail but buffer all 8 MiB.
+        tracing = tracemalloc.is_tracing()
+        if not tracing:
+            tracemalloc.start()
+        try:
+            tracemalloc.reset_peak()
+            before = tracemalloc.get_traced_memory()[0]
+            data, err, _ = self._run_with(b"tail\n", repeat=64)
+            peak = tracemalloc.get_traced_memory()[1] - before
+        finally:
+            if not tracing:
+                tracemalloc.stop()
+        self.assertIsNone(err)
+        self.assertEqual(data, b"[websh: capture truncated to the last 65537 bytes]\n"
+                         + b"x" * (65537 - 5) + b"tail\n")
+        self.assertLess(peak, 2 * 1024 * 1024, "capture buffered history or stderr")
+
+    def test_capture_preserves_remote_error_and_discards_stdout(self):
+        data, err, _ = self._run_with(b"partial", returncode=2, stderr=b"lost pane\n")
+        self.assertIsNone(data)
+        self.assertEqual(err, "tmux exit 2: lost pane")
 
     def test_capture_uses_bounded_line_range(self):
         data, err, cmd = self._run_with(b"hello\n")

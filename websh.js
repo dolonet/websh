@@ -474,7 +474,8 @@ async function sealedFetch(method, action, query, body, opts) {
   // output_many uses POST only to carry the cursor list. No other POST
   // is granted read-only recovery or cancellation semantics.
   let readOnlyBatch = method === 'POST' && action === 'output_many';
-  let cancellableRead = readOnlyBatch || (method === 'GET' && action === 'ls');
+  let cancellableRead = readOnlyBatch ||
+    (method === 'GET' && (action === 'ls' || action === 'download'));
   let asked = Date.now();
   for (let attempt = 0; ; attempt++) {
     let ch;
@@ -501,8 +502,8 @@ async function sealedFetch(method, action, query, body, opts) {
     let context = {ch: ch, error: null};
     let replyError = () => {
       // Pane joins rebuild output batches; listing close/navigation and
-      // typing cancel ls reads. Intentional cancellation of exactly these
-      // reads must not invalidate a healthy shared encrypted channel.
+      // typing cancel ls reads. A user can also cancel a download.
+      // None of these should invalidate a healthy shared channel.
       if (cancellableRead && opts.signal && opts.signal.aborted)
         return new DOMException('aborted', 'AbortError');
       return _sealReplyError(ch, mutation, context);
@@ -7671,26 +7672,21 @@ function uploadBlocker(p) {
   return '';
 }
 
-// o.destDir: an absolute remote directory to drop the files into -
-// what the file browser is showing. Without it the destination is the
-// pane's own working directory, as before.
+// The file browser supplies an absolute destination. Otherwise use
+// tmux's current directory on persistent panes and $HOME elsewhere.
 function startUploadFiles(id, files, o) {
   let p = panes[id];
   if (!files.length || uploadBlocker(p)) return;
   let totalSize = 0;
   files.forEach(f => { totalSize += f.size });
+  let destDir = (o && o.destDir) || null;
   p.upload = {
-    files:files, fileIndex:0, cancelled:false,
-    destDir: (o && o.destDir) || null,
+    files:files, fileIndex:0, cancelled:false, sid:p.sid,
+    destDir:destDir, home:!destDir && !p.persistent,
     totalSize:totalSize, sentBytes:0, fileOffset:0, fileSize:0,
     currentFile:null, currentTmp:null, xhr:null,
-    // Persistent sessions: server-side finalize landed each file at
-    // a known absolute path. Surfaced in the final banner so the
-    // user knows exactly where each upload went.
-    placed:[],
-    // Non-persistent + alt-screen: mv was skipped, file is at
-    // $HOME/.websh-tmp-* and the user must move it themselves.
-    staged:[]
+    placed:[],   // confirmed final paths
+    staged:[]    // temporary paths on servers without home placement
   };
   showUploadProgress(p);
   updatePaneBadge(p);
@@ -7698,10 +7694,8 @@ function startUploadFiles(id, files, o) {
 }
 
 // ── Drag-and-drop upload ────────────────────────────────────────────
-// Dropping files on a pane uploads them exactly like the Upload button
-// (same destination: the pane's working directory on persistent panes,
-// $HOME + mv otherwise). Folders are refused - the upload pipeline
-// streams single files.
+// Dropping files on a pane uses the Upload button's destination.
+// Folders are refused - the upload pipeline streams single files.
 function _dragHasFiles(ev) {
   let t = ev.dataTransfer && ev.dataTransfer.types;
   return !!t && Array.prototype.indexOf.call(t, 'Files') >= 0;
@@ -7821,89 +7815,60 @@ document.addEventListener('dragend', clearAllDropTargets);
   document.addEventListener(t, clearAllDropTargets, true));
 window.addEventListener('blur', clearAllDropTargets);
 
-// Encode filename as base64 to avoid ANY shell injection
-function safeShellName(name) { return btoa(unescape(encodeURIComponent(name))); }
-
-// Move uploaded tmp file from $HOME → cwd of foreground shell, with
-// auto-increment if a file with that name already exists.
-function makeUploadMvCmd(finalName, tmpName) {
-  let bf = safeShellName(finalName);
-  let bt = safeShellName(tmpName);
-  return `t="$HOME/$(echo ${bt} | base64 -d)"; ` +
-    `f="$(echo ${bf} | base64 -d)"; ` +
-    'b="${f%.*}"; e="${f##*.}"; ' +
-    'if [ "$b.$e" = "$f" ]; then ' +
-      'n=1; while [ -e "$f" ]; do f="$b($n).$e"; n=$((n+1)); done; ' +
-    'else ' +
-      // Build name(1), name(2), ... from the ORIGINAL name. The old
-      // ${f%(*)} stripped the shortest "(...)" suffix, mangling real names
-      // with parentheses (report(final) -> report(1)). Mirrors the
-      // server-side finalize_upload fix.
-      'o="$f"; n=1; while [ -e "$f" ]; do f="$o($n)"; n=$((n+1)); done; ' +
-    'fi; ' +
-    // `--` plus `./` keep mv from parsing the destination as a flag if
-    // the user uploaded a file whose name starts with `-`. Mirrors the
-    // server-side finalize_upload path.
-    'mv -- "$t" "./$f"\n';
+// A reconnect can change the host behind this pane. Every piece,
+// placement and cleanup belongs to the session that began the queue.
+function uploadActive(p, u) {
+  if (!u || u.cancelled || p.upload !== u) return false;
+  if (u.sid === p.sid) return true;
+  finishUpload(p, false, 'The terminal session changed. Check the original host' +
+               (u.currentTmp ? ' for ' + u.currentTmp + ' in your home folder' : '') + '.');
+  return false;
 }
 
-// After bytes have landed at $HOME/<tmp>, move them into the user's
-// shell cwd. Persistent sessions take the server-side path: a single
-// /api/upload_finalize call uses tmux's #{pane_current_path} +
-// ControlMaster to do the mv with no foreground keystrokes, so vim,
-// less, htop etc. are never disturbed. Non-persistent sessions fall
-// back to typing the mv into the foreground PTY (the only thing
-// that knows their cwd), with an alt-screen guard so the keystrokes
-// are skipped while a TUI is in front — those files are surfaced as
-// staged at $HOME/.websh-tmp-* in the upload banner so the user can
-// move them by hand.
-function finalizeUploadedFile(p, file) {
+// An empty input queue cannot tell us whether the shell has a partial
+// command or another program is reading keys. Always place files over
+// the side channel. Retry only explicit refusals before dispatch.
+async function finalizeUploadedFile(p) {
   let u = p.upload;
   let tmp = u.currentTmp, fname = u.currentFile;
-  // A named destination needs no tmux and no keystrokes, so it is the
-  // server path for every pane - the foreground mv below exists only
-  // because a non-persistent shell's cwd is unknowable from here.
-  if (p.persistent || u.destDir) {
-    let body = { session_id: p.sid, tmp: tmp, final: fname };
-    if (u.destDir) body.dir = u.destDir;
-    return api('upload_finalize', { body: body })
-      .then(r => {
-        if (r && r.ok && r.path) {
-          u.placed.push({ name: fname, path: r.path });
-          return;
-        }
-        // Server says non-persistent (shouldn't happen for a persistent
-        // pane, but is the documented graceful-fallback shape) — fall
-        // through to the keystroke path. Any other error is a hard
-        // failure.
-        if (r && r.non_persistent && !u.destDir) return foregroundMv(p, fname, tmp);
-        return Promise.reject(r && r.error ? r.error : 'finalize failed');
-      });
+  let body = {session_id: u.sid, tmp: tmp, final: fname};
+  if (u.destDir) body.dir = u.destDir;
+  else if (u.home) body.home = true;
+  for (let attempt = 0; uploadActive(p, u); attempt++) {
+    u.placing = true;
+    let r = await api('upload_finalize', {body: body});
+    if (u.cancelled || p.upload !== u) return;
+    if (r && r._status === 200 && r.ok === true && !r.error &&
+        typeof r.path === 'string' && r.path) {
+      u.placing = false;
+      u.placed.push(r.path);
+      return;
+    }
+    // Older servers ignore home and report that tmux is unavailable.
+    // The complete file is still in $HOME under its staging name.
+    if (u.home && r && r._status === 200 && r.ok === false &&
+        r.non_persistent === true && !r.error) {
+      u.placing = false;
+      u.staged.push('$HOME/' + tmp);
+      return;
+    }
+    let st = r && r.error && r._status;
+    let throttled = st === 429 && r.code === 'rate_limited';
+    let busy = st === 503 && (r.code === 'busy' || r.code === 'restarting' || r.error === 'busy');
+    if (!throttled && !busy) {
+      if (st === 400 || st === 403 || st === 404 || st === 409) u.placing = false;
+      throw new Error(r && r.error || 'finalize failed');
+    }
+    u.placing = false;
+    if (attempt >= (throttled ? 24 : 3)) throw new Error('the server is still busy');
+    await delay(Math.min(3000, UPLOAD_RETRY_BASE_MS * (attempt + 1)));
   }
-  return foregroundMv(p, fname, tmp);
 }
 
-// Type the mv into the foreground PTY. Only path that knows the
-// non-persistent shell's cwd. Skipped under alt-screen so we don't
-// stuff text into a running editor.
-function foregroundMv(p, fname, tmp) {
-  let u = p.upload;
-  let altScreen = p.term && p.term.buffer.active &&
-    p.term.buffer.active.type === 'alternate';
-  if (altScreen) {
-    u.staged.push({ name: fname, tmp: tmp });
-    return Promise.resolve();
-  }
-  return api('input', { body: { session_id: p.sid,
-                                data: makeUploadMvCmd(fname, tmp) } });
-}
-
-// The bytes are safe in $HOME/<tmp>; only the move failed. Say where
-// they are and WHY the move failed - the server's reason (a folder that
-// vanished, a read-only one) is what the user needs to act on, and the
-// destination is the one they chose, not "the current directory".
+// The move may already have run if the reply was lost. In that case
+// do not promise the user the staged file still exists.
 function describeFinalizeError(err, u) {
-  let where = u && u.destDir ? u.destDir : 'the current directory';
+  let where = u && u.home ? '$HOME' : (u && u.destDir) || 'the current directory';
   let tmp = u && u.currentTmp ? ' as ' + u.currentTmp : '';
   let reason = typeof err === 'string' ? err : (err && err.message) || '';
   let why;
@@ -7915,8 +7880,14 @@ function describeFinalizeError(err, u) {
     why = 'the connection to the host is not ready yet';
   } else if (/not a directory/i.test(reason)) {
     why = where + ' is not a folder';
+  } else if (u && u.placing) {
+    why = reason || 'the move may still be in progress';
   } else {
     why = 'it could not be moved to ' + where + (reason ? ' (' + reason + ')' : '');
+  }
+  if (u && u.placing) {
+    return 'Move unconfirmed — ' + why + '. Check ' + where + ' and look for ' +
+      u.currentTmp + ' in your home folder before retrying.';
   }
   return 'saved to your home folder' + tmp + ', but ' + why;
 }
@@ -8013,7 +7984,7 @@ let UPLOAD_WALLCLOCK_MS = 35000;
 
 function uploadNextFile(p) {
   let u = p.upload;
-  if (!u || u.cancelled) return;
+  if (!uploadActive(p, u)) return;
   if (u.fileIndex >= u.files.length) { finishUpload(p, true); return; }
   let file = u.files[u.fileIndex];
   u.fileSize = file.size;
@@ -8042,16 +8013,17 @@ function uploadNextFile(p) {
   }
 }
 
-function uploadUrl(p, u, offset) {
+function uploadUrl(u, offset) {
   return `${API}?action=upload` +
-    `&session_id=${encodeURIComponent(p.sid)}` +
+    `&session_id=${encodeURIComponent(u.sid)}` +
     `&path=${encodeURIComponent(u.currentTmp)}` +
     (offset === undefined ? '' : `&offset=${offset}`);
 }
 
 function uploadFileDone(p, u, file) {
-  finalizeUploadedFile(p, file).then(() => {
-    if (!u || u.cancelled) return;
+  if (!uploadActive(p, u)) return;
+  finalizeUploadedFile(p).then(() => {
+    if (!uploadActive(p, u)) return;
     u.sentBytes += file.size;
     u.fileOffset = 0;
     u.fileIndex++;
@@ -8061,15 +8033,9 @@ function uploadFileDone(p, u, file) {
     updateUploadProgress(p);
     uploadNextFile(p);
   })
-  // Bytes already landed at $HOME/<tmp>; only the move into the cwd
-  // failed. Lead with the reassuring plain-language fact and drop the
-  // raw server string + the "$HOME" jargon from the banner (the detail
-  // is still logged below). Guard on u.cancelled like the .then() above,
-  // so a finalize rejection that lands during the cancel window doesn't
-  // clobber the "Cancelled" banner.
-  .catch((err) => {
-    if (!u || u.cancelled) return;
-    if (err) console.warn('websh: upload finalize failed:', err);
+  // A late rejection must not clobber cancellation or the next upload.
+  .catch(err => {
+    if (!uploadActive(p, u)) return;
     finishUpload(p, false, describeFinalizeError(err, u));
   });
 }
@@ -8134,7 +8100,7 @@ function switchUploadToText(p, u) {
 }
 
 function sendUploadPiece(p, u, file, offset) {
-  if (!u || u.cancelled || p.upload !== u) return;
+  if (!uploadActive(p, u)) return;
   // Sealed, every piece of the file is the same size on the wire: the
   // (possibly shrunk) piece size, but never more than the file's bucket.
   let sealed = sealedOn();
@@ -8144,7 +8110,7 @@ function sendUploadPiece(p, u, file, offset) {
   // Text piece: the same bytes as {"b64": ...} (sealed mode is text already).
   let asText = !sealed && !!u.text;
   u.xhr = xhr;
-  xhr.open('POST', uploadUrl(p, u, offset), true);
+  xhr.open('POST', uploadUrl(u, offset), true);
   xhr.setRequestHeader('Content-Type', asText ? 'application/json' : 'application/octet-stream');
   xhr.timeout = UPLOAD_CHUNK_TIMEOUT_MS;
 
@@ -8327,7 +8293,7 @@ function sendUploadPiece(p, u, file, offset) {
   armWatchdog();
   if (!asText) { xhr.send(file.slice(offset, end)); return; }
   file.slice(offset, end).arrayBuffer().then(buf => {
-    if (!u || u.cancelled || u.xhr !== xhr) return;
+    if (!uploadActive(p, u) || u.xhr !== xhr) return;
     xhr.send('{"b64":"' + _b64enc(new Uint8Array(buf)) + '"}');
   }, () => { if (u.xhr === xhr) { clearWatchdog(); retry('the file could not be read', false); } });
 }
@@ -8343,7 +8309,7 @@ function uploadDataDone(p, u, file) {
 }
 
 function sendUploadPadding(p, u, file) {
-  if (!u || u.cancelled || p.upload !== u) return;
+  if (!uploadActive(p, u)) return;
   if (u.sealSent >= u.sealT) {
     if (!u.sealExtra) { uploadFileDone(p, u, file); return; }
     u.sealExtra = false;
@@ -8352,7 +8318,7 @@ function sendUploadPadding(p, u, file) {
   let xhr = newApiXhr({to: step, pad: true});
   if (!(xhr instanceof SealedXhr)) { uploadFileDone(p, u, file); return; }  // turned off meanwhile
   u.xhr = xhr;
-  xhr.open('POST', uploadUrl(p, u, file.size), true);
+  xhr.open('POST', uploadUrl(u, file.size), true);
   xhr.timeout = UPLOAD_CHUNK_TIMEOUT_MS;
   let done = () => { if (u && !u.cancelled && p.upload === u) uploadFileDone(p, u, file); };
   xhr.onload = () => {
@@ -8369,7 +8335,7 @@ function sendUploadPadding(p, u, file) {
 function sendUploadWhole(p, u, file) {
   let xhr = newApiXhr(sealedOn() ? {to: u.sealT || sealedUploadBucket(file.size)} : null);
   u.xhr = xhr;
-  xhr.open('POST', uploadUrl(p, u), true);
+  xhr.open('POST', uploadUrl(u), true);
   xhr.setRequestHeader('Content-Type', 'application/octet-stream');
   xhr.upload.onprogress = e => {
     if (!u || u.cancelled) return;
@@ -8495,16 +8461,12 @@ function finishUpload(p, success, reason) {
     if (success) {
       bar.style.width = '100%'; bar.style.background = 'var(--ok)';
       if (staged.length) {
-        // Files landed in $HOME but auto-mv was skipped (alt-screen).
-        // Tell the user where to look so the upload isn't a silent no-op.
-        text.textContent = staged.length === 1
-          ? 'Saved to $HOME/' + staged[0].tmp + ' (alt-screen — mv manually)'
-          : 'Saved ' + staged.length + ' files to $HOME/.websh-tmp-* (alt-screen)';
+        bar.style.background = 'var(--wn)';
+        text.textContent = 'Saved to ' + staged.join(', ') + ' — rename manually';
       } else if (placed.length === 1) {
-        // Persistent finalize gave us the absolute path — show it.
-        text.textContent = 'Saved to ' + placed[0].path;
-      } else if (placed.length > 1 && u.destDir) {
-        text.textContent = 'Saved ' + placed.length + ' files to ' + u.destDir;
+        text.textContent = 'Saved to ' + placed[0];
+      } else if (placed.length > 1 && (u.destDir || u.home)) {
+        text.textContent = 'Saved ' + placed.length + ' files to ' + (u.destDir || '$HOME');
       } else {
         text.textContent = 'Upload complete';
       }
@@ -8531,14 +8493,16 @@ function cancelUpload(id) {
   // Best-effort cleanup of the partial $HOME/<tmp> via the
   // ControlMaster side-channel — keystroke-free, so a TUI in front
   // of the foreground PTY (vim/less/htop) is left alone.
-  if (tmpName) {
-    api('upload_cancel', { body: { session_id: p.sid, tmp: tmpName } })
+  // A move may already be running. Do not race it with rm or
+  // destroy the only recoverable copy when the outcome is unknown.
+  if (tmpName && !u.placing) {
+    api('upload_cancel', { body: { session_id: u.sid, tmp: tmpName } })
       .catch(() => {});
   }
 
-  settleTransfer(p, 'upload', 2000, (bar, text) => {
+  settleTransfer(p, 'upload', u.placing ? 6000 : 2000, (bar, text) => {
     bar.style.background = 'var(--wn)';
-    text.textContent = 'Cancelled';
+    text.textContent = u.placing ? describeFinalizeError(null, u) : 'Cancelled';
   });
 }
 
@@ -8555,86 +8519,164 @@ function triggerDownload(id) {
   showFileBrowser(id);
 }
 
-// Resolves true when the file has been saved, false on any failure or
-// cancellation - fbBulkDownload chains the queue on it. o.settleDelay
-// shortens how long the finished transfer stays on the pane bar so the
-// next file in a queue isn't blocked behind it.
-function startFastDownload(id, path, o) {
+// A fetch chunk can split any field or contain many complete records.
+// Only payload slices reach the Blob. A zero length announces the final
+// count, never an empty piece. Read past it for EOF (in sealed mode,
+// that read also verifies the encrypted end frame).
+async function* downloadBytes(reader, framed, dl, progress) {
+  let buf = new Uint8Array(0), pos = 0;
+  let incomplete = () => new Error('Download incomplete — please try again');
+  async function available() {
+    while (pos === buf.length) {
+      let next = await reader.read();
+      if (dl.cancelled) throw new Error('Cancelled');
+      if (next.done) return false;
+      buf = next.value;
+      pos = 0;
+    }
+    return true;
+  }
+  async function word() {
+    let n = 0;
+    for (let i = 0; i < 4; i++) {
+      if (pos === buf.length && !await available()) throw incomplete();
+      n = n * 256 + buf[pos++];
+    }
+    return n;
+  }
+  async function size(allowUnknown) {
+    let hi = await word(), lo = await word();
+    if (allowUnknown && hi === 0xffffffff && lo === 0xffffffff) return null;
+    // The browser cap is below 2^32, so no high word can be valid.
+    if (hi || lo > MAX_DOWNLOAD_BYTES) throw new Error('file too large');
+    return lo;
+  }
+  if (framed) dl.total = await size(true);
+  if (dl.total > MAX_DOWNLOAD_BYTES) throw new Error('file too large');
+  let left = framed ? 0 : Infinity;
+  for (;;) {
+    if (!left) {
+      left = await word();
+      if (!left) {
+        if (await size(false) !== dl.received || await available()) throw incomplete();
+        break;
+      }
+      if (left > 256 * 1024) throw incomplete();
+    }
+    if (!await available()) {
+      if (framed) throw incomplete();
+      break;
+    }
+    let n = Math.min(left, buf.length - pos);
+    dl.received += n;
+    if (dl.received > MAX_DOWNLOAD_BYTES) throw new Error('download exceeded size limit');
+    if (dl.total !== null && dl.received > dl.total) throw incomplete();
+    progress();
+    yield buf.subarray(pos, pos + n);
+    pos += n;
+    left -= n;
+  }
+  if (dl.total !== null && dl.received !== dl.total) throw incomplete();
+}
+
+// Let the browser build (and, where supported, spool) the Blob as the
+// stream arrives. Retaining every Uint8Array until new Blob(chunks)
+// used to pin another whole copy of a large file on the JS heap.
+async function downloadBlob(bytes) {
+  let type = 'application/octet-stream';
+  if (typeof ReadableStream !== 'undefined' && typeof Response !== 'undefined' &&
+      Response.prototype.blob) {
+    let body = new ReadableStream({
+      async pull(ctl) {
+        let next = await bytes.next();
+        if (next.done) ctl.close();
+        else ctl.enqueue(next.value);
+      }
+    });
+    return new Response(body, {headers: {'Content-Type': type}}).blob();
+  }
+  // Old browsers without a streaming Response constructor.
+  let parts = [];
+  for await (let part of bytes) parts.push(part);
+  return new Blob(parts, {type: type});
+}
+
+// Resolves when the pane can take another transfer. fbBulkDownload
+// chains the queue on it and shortens the delay between files.
+async function startFastDownload(id, path, o) {
   let p = panes[id];
-  if (!p || !p.sid || p.upload || p.download) return Promise.resolve(false);
+  if (!p || !p.sid || p.upload || p.download) return false;
   let settleDelay = (o && o.settleDelay) || 2000;
   let filename = path.split('/').pop() || 'download';
   let ctrl = new AbortController();
-  p.download = {cancelled: false, filename: filename, abort: () => ctrl.abort()};
+  let reader;
+  let dl = p.download = {cancelled: false, filename: filename, received: 0, total: null,
+                         abort: () => { ctrl.abort(); _quietCancel(reader); }};
+  let active = () => p.download === dl && !dl.cancelled;
   showUploadProgress(p);
   updatePaneBadge(p);
-
+  let framed = serverConfig && serverConfig.download_framed === true;
   let url = API + '?action=download&session_id=' + encodeURIComponent(p.sid) +
-            '&path=' + encodeURIComponent(path);
-  return apiFetch(url, {signal: ctrl.signal})
-    .then(resp => {
-      if (!resp.ok) {
-        return resp.json().then(e => { throw new Error(e.error || 'failed'); });
+            '&path=' + encodeURIComponent(path) + (framed ? '&framed=1' : '');
+  try {
+    let resp = await apiFetch(url, {signal: ctrl.signal});
+    if (!active()) { _quietCancel(resp.body); return false; }
+    if (!resp.ok) throw new Error((await resp.json()).error || 'Download failed');
+    let type = (resp.headers.get('Content-Type') || '').split(';')[0].trim().toLowerCase();
+    // Never hand the user framing bytes (or a proxy's HTML) as a file.
+    if (resp.status !== 200 || type !== (framed ? 'application/x-websh-download-v1'
+                                               : 'application/octet-stream')) {
+      throw new Error('Unexpected download response');
+    }
+    if (!framed) {
+      let len = resp.headers.get('Content-Length');
+      if (len !== null) {
+        if (!/^[0-9]+$/.test(len)) throw new Error('Invalid download size');
+        dl.total = Number(len);
       }
-      let total = parseInt(resp.headers.get('Content-Length') || '0', 10);
-      if (total > MAX_DOWNLOAD_BYTES) {
-        throw new Error('file too large (' + (total / 1048576).toFixed(0) + ' MB)');
-      }
-      let chunks = [], received = 0;
-      let reader = resp.body.getReader();
-      // Cache the progress nodes once. pump() runs per stream chunk, so
-      // re-querying three selectors every chunk is needless DOM work on a
-      // large download; the nodes are stable for the pane's lifetime.
-      let progBar = p.el && p.el.querySelector(
-        '[data-upload-progress] .upload-progress-bar');
-      let progText = p.el && p.el.querySelector(
-        '[data-upload-progress] .upload-progress-text');
-      function pump() {
-        return reader.read().then(({done, value}) => {
-          if (done) return;
-          if (!p.download || p.download.cancelled) { reader.cancel(); return; }
-          chunks.push(value);
-          received += value.length;
-          if (received > MAX_DOWNLOAD_BYTES) {
-            // Server didn't advertise Content-Length but the stream is
-            // overrunning the cap. Abort before the tab OOMs.
-            reader.cancel();
-            throw new Error('download exceeded ' +
-              (MAX_DOWNLOAD_BYTES / 1073741824).toFixed(0) + ' GB cap');
-          }
-          if (progBar) {
-            let pct = total > 0 ? Math.round(received / total * 100) : 30;
-            progBar.style.width = pct + '%';
-            let sz = received < 1048576
-              ? Math.round(received / 1024) + ' KB'
-              : (received / 1048576).toFixed(1) + ' MB';
-            if (progText) progText.textContent = filename + ' (' + sz + ')';
-          }
-          return pump();
-        });
-      }
-      return pump().then(() => {
-        // Cancellation: pump returns undefined on cancel, which resolves
-        // the promise. Without this guard we'd still build a partial
-        // Blob and trigger a save dialog with success UI. The .catch
-        // branch below has the same guard.
-        if (!p.download || p.download.cancelled) return false;
-        let blob = new Blob(chunks, {type: 'application/octet-stream'});
-        let a = document.createElement('a');
-        a.href = URL.createObjectURL(blob);
-        a.download = filename;
-        document.body.appendChild(a); a.click();
-        document.body.removeChild(a);
-        URL.revokeObjectURL(a.href);
-        return finishDownload(p, true, null, settleDelay).then(() => true);
+    }
+    reader = resp.body.getReader();
+    let bar = p.el && p.el.querySelector('[data-upload-progress] .upload-progress-bar');
+    let text = p.el && p.el.querySelector('[data-upload-progress] .upload-progress-text');
+    let pending = false;
+    function progress() {
+      if (!bar || pending) return;
+      pending = true;
+      requestAnimationFrame(() => {
+        pending = false;
+        if (!active()) return;
+        let n = dl.received;
+        let pct = dl.total ? Math.min(99, Math.round(n / dl.total * 100)) : 30;
+        bar.style.width = pct + '%';
+        let sz = n < 1048576 ? Math.round(n / 1024) + ' KB' : (n / 1048576).toFixed(1) + ' MB';
+        if (text) text.textContent = filename + ' (' + sz + ')';
+        paintFbXfer(p);
       });
-    })
-    .catch(e => {
-      if (p.download && !p.download.cancelled)
-        return finishDownload(p, false, e.message || 'download failed', settleDelay)
-          .then(() => false);
-      return false;
-    });
+    }
+    let blob = await downloadBlob(downloadBytes(reader, framed, dl, progress));
+    if (!active()) return false;
+    if (blob.size !== dl.received) throw new Error('Download incomplete');
+    let a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = filename;
+    document.body.appendChild(a);
+    try { a.click(); }
+    finally { document.body.removeChild(a); URL.revokeObjectURL(a.href); }
+    let warning = null;
+    if (!framed && dl.total === null) {
+      warning = 'Older server — download may be incomplete';
+      if (o && o.unverified) o.unverified();
+      else settleDelay = 6000;
+    }
+    await finishDownload(p, true, warning, settleDelay);
+    return true;
+  } catch (e) {
+    if (active()) {
+      dl.abort();
+      await finishDownload(p, false, e.message || 'Download failed', settleDelay);
+    }
+    return false;
+  }
 }
 
 // Resolves when the pane can take another transfer (see settleTransfer).
@@ -8643,7 +8685,10 @@ function finishDownload(p, success, msg, settleDelay) {
   if (!dl) return Promise.resolve();
   dl.cancelled = true;
   return settleTransfer(p, 'download', settleDelay || 2000, (bar, text) => {
-    if (success) {
+    if (success && msg) {
+      bar.style.background = 'var(--wn)';
+      text.textContent = msg;
+    } else if (success) {
       bar.style.width = '100%'; bar.style.background = 'var(--ok)';
       text.textContent = 'Download complete';
     } else {
@@ -8834,6 +8879,7 @@ const _fbTrap = makeModalTrap('fbOv', () => {
 function showFileBrowser(id) {
   let p = panes[id];
   if (!p || !p.sid) return;
+  stopFbWindow();
   _fbId = id;
   // Which machine this is. The browser can delete and rename, and with
   // several panes open (or after a nested ssh changed OSC 7) the rows
@@ -8920,6 +8966,7 @@ function fbCopyPath() {
 }
 
 function closeFb() {
+  stopFbWindow();
   cancelFbForeground();
   // Drop any armed confirmation without running its DOM restore — the
   // list is about to be discarded, and a stale closure would otherwise
@@ -9043,8 +9090,89 @@ function reloadFbDir() {
   if (_fbCurPath) loadFbDir(_fbCurPath);
 }
 
+// Keep one real, focusable row and its filename in the document for
+// every entry. Find-in-page, Tab, sorting, filtering and Shift-click
+// still see the whole directory. Only the expensive icons, metadata
+// and controls follow the viewport in a large directory.
+const FB_WINDOW_MIN = 200;
+const FB_WINDOW_MARGIN = 240;     // about eight rows above and below
+let _fbWindow = null;
+
+function stopFbWindow() {
+  if (!_fbWindow) return;
+  _fbWindow.stop();
+  _fbWindow = null;
+}
+
+function watchFbWindow(list) {
+  let rows = [], detailed = new Set();
+  function paint() {
+    let box = list.getBoundingClientRect();
+    if (!box.height) return;
+    // Measure before changing the DOM. An inline editor can be taller
+    // than a file row, so use actual positions, including on phones.
+    let low = 0, high = rows.length;
+    while (low < high) {
+      let mid = (low + high) >>> 1;
+      if (rows[mid].getBoundingClientRect().bottom < box.top - FB_WINDOW_MARGIN) low = mid + 1;
+      else high = mid;
+    }
+    let keep = new Set();
+    for (let i = low; i < rows.length; i++) {
+      if (rows[i].getBoundingClientRect().top > box.bottom + FB_WINDOW_MARGIN) break;
+      keep.add(rows[i]);
+    }
+    // Shift-Tab from the footer must hit the last Delete button. A
+    // focused row stays intact even if the user scrolls it out of view.
+    if (rows.length) keep.add(rows[rows.length - 1]);
+    let active = document.activeElement && document.activeElement.closest('.fb-row');
+    if (active && active.parentNode === list && active._fbEntry) {
+      keep.add(active);
+      let prev = active.previousElementSibling;
+      while (prev && prev.classList.contains('fb-hide')) prev = prev.previousElementSibling;
+      if (prev && prev._fbEntry) keep.add(prev);
+    }
+    for (let row of detailed) {
+      if (keep.has(row) || row.matches('.fb-edit,.fb-confirm')) continue;
+      // Keep the actual name node in place, including a browser's
+      // text selection or find-in-page match inside it.
+      let name = row.querySelector('.fb-nm');
+      while (name.previousSibling) name.previousSibling.remove();
+      while (name.nextSibling) name.nextSibling.remove();
+      if (name.firstElementChild) name.firstElementChild.remove();  // link badge
+      detailed.delete(row);
+    }
+    for (let row of keep) {
+      if (detailed.has(row)) continue;
+      let e = row._fbEntry;
+      fillFbRow(row, fbIsDir(e) ? null : e.size, e.mtime);
+      wireFbRow(row, row._fbPath, e.name, e.type);
+      detailed.add(row);
+    }
+  }
+  let resize = new ResizeObserver(paint);
+  resize.observe(list);
+  list.addEventListener('scroll', paint);
+  list.addEventListener('focusin', paint);
+  return {
+    refresh() {
+      rows = fbVisibleRows().filter(row => row._fbEntry);
+      paint();
+    },
+    stop() {
+      resize.disconnect();
+      list.removeEventListener('scroll', paint);
+      list.removeEventListener('focusin', paint);
+      list.textContent = '';
+      _fbEntries = null;
+    }
+  };
+}
+
 function renderFbEntries(entries, absPath) {
   let list = $('fbList');
+  stopFbWindow();
+  let large = entries.length >= FB_WINDOW_MIN && typeof ResizeObserver !== 'undefined';
   // Every row here is about to be replaced, so an armed confirmation
   // from the previous listing no longer refers to anything on screen.
   _fbConfirm = null;
@@ -9068,7 +9196,7 @@ function renderFbEntries(entries, absPath) {
   for (let e of sortFbEntries(entries)) {
     let fullPath = absPath.endsWith('/') ? absPath + e.name : absPath + '/' + e.name;
     let row = makeFbRow(e.type, e.name, fbIsDir(e) ? null : e.size, e.mtime,
-                        {dirLink: fbIsDir(e) && e.type === 'l'});
+                        {dirLink: fbIsDir(e) && e.type === 'l', defer: large});
     // While a row is showing an inline editor (delete-confirm or rename)
     // it stops being a download/navigate target — otherwise the click
     // that lands next to the editor would act on the row underneath.
@@ -9099,7 +9227,12 @@ function renderFbEntries(entries, absPath) {
         if (id) startFastDownload(id, fullPath);
       });
     }
-    wireFbRow(row, fullPath, e.name, e.type);
+    if (large) {
+      row._fbEntry = e;
+      row._fbPath = fullPath;
+    } else {
+      wireFbRow(row, fullPath, e.name, e.type);
+    }
     makeFbRowKeyboardable(row);
     list.appendChild(row);
   }
@@ -9109,6 +9242,7 @@ function renderFbEntries(entries, absPath) {
     list.appendChild(m);
   }
   // Apply the dotfile toggle and any active name filter to the fresh rows.
+  if (large) _fbWindow = watchFbWindow(list);
   applyFbVisibility();
 }
 
@@ -9143,7 +9277,20 @@ function fbRowIsDir(row) {
 function makeFbRow(type, name, size, mtime, o) {
   let row = document.createElement('div');
   row.className = 'fb-row';
-  let dirLink = !!(o && o.dirLink);
+  row.dataset.type = type;
+  row.dataset.name = name;
+  if (o && o.dirLink) { row.dataset.dirlink = '1'; row.title = 'Link to a folder'; }
+  let label = document.createElement('span');
+  label.className = 'fb-nm';
+  label.textContent = name;
+  row.appendChild(label);
+  if (!(o && o.defer)) fillFbRow(row, size, mtime, o && o.noActions);
+  return row;
+}
+
+function fillFbRow(row, size, mtime, noActions) {
+  let {name, type, dirlink} = row.dataset;
+  let dirLink = dirlink === '1';
   let icon = ic(type === 'd' || dirLink ? 'folder' : type === 'l' ? 'link' : 'file');
   let sizeStr = '';
   if (size !== null && size !== undefined) {
@@ -9155,22 +9302,20 @@ function makeFbRow(type, name, size, mtime, o) {
   // Rename + delete live in a fixed-width group at the far right, after
   // the metadata columns. The ".." row gets no buttons, but the empty
   // group keeps its width so the size/date columns stay aligned.
-  row.dataset.type = type;
-  if (dirLink) { row.dataset.dirlink = '1'; row.title = 'Link to a folder'; }
-  row.innerHTML =
-    (o && o.noActions ? '<span class="fb-ck-sp" style="width:14px;flex-shrink:0"></span>'
-                      : '<input type="checkbox" class="fb-ck" tabindex="-1">') +
-    '<span class="fb-ic">' + icon + '</span>' +
-    '<span class="fb-nm">' + esc(name) +
-      (dirLink ? '<span class="fb-lnk" title="Link to a folder">' + ic('link') + '</span>' : '') +
-    '</span>' +
+  if (dirLink) row.firstElementChild.insertAdjacentHTML('beforeend',
+    '<span class="fb-lnk" title="Link to a folder">' + ic('link') + '</span>');
+  row.insertAdjacentHTML('afterbegin',
+    (noActions ? '<span class="fb-ck-sp" style="width:14px;flex-shrink:0"></span>'
+               : '<input type="checkbox" class="fb-ck" tabindex="-1">') +
+    '<span class="fb-ic">' + icon + '</span>');
+  row.insertAdjacentHTML('beforeend',
     '<span class="fb-sz">' + esc(sizeStr) + '</span>' +
     '<span class="fb-dt">' + esc(fbDate(mtime)) + '</span>' +
-    '<span class="fb-act"></span>';
+    '<span class="fb-act"></span>');
   // The action buttons carry the (remote-controlled) filename in an
   // attribute, so they are built with the DOM API: setAttribute never
   // parses markup, whatever the name contains.
-  if (!(o && o.noActions)) {
+  if (!noActions) {
     let acts = row.querySelector('.fb-act');
     for (let [cls, attr, title, glyph] of [
         ['fb-ren', 'data-fb-ren', 'Rename', 'pencil'],
@@ -9185,10 +9330,10 @@ function makeFbRow(type, name, size, mtime, o) {
     }
   }
   let ck = row.querySelector('.fb-ck');
-  if (ck) ck.setAttribute('aria-label', 'Select ' + name);
-  // The visibility pass (dotfile toggle + name filter) reads the name here.
-  row.dataset.name = name;
-  return row;
+  if (ck) {
+    ck.setAttribute('aria-label', 'Select ' + name);
+    ck.checked = _fbSel.has(name);
+  }
 }
 
 // "3 Feb 14:05" within the last ~6 months, "3 Feb 2024" beyond it —
@@ -9266,6 +9411,7 @@ function reorderFbRows() {
     list.insertBefore(row, anchor);
     anchor = row.nextSibling;
   }
+  if (_fbWindow) _fbWindow.refresh();
   return true;
 }
 
@@ -9337,10 +9483,11 @@ function askFbDelete(row, fullPath, name, type) {
     row.classList.remove('fb-confirm');
     row.innerHTML = restore;
     wireFbRow(row, fullPath, name, type);
-    applyFbVisibility();
     // The focused Cancel button was just destroyed; without this, focus
     // fell to <body> and the next Tab restarted at the top of the modal.
+    // Restore it before an offscreen row can shed its controls.
     if (hadFocus) { let b = row.querySelector('[data-fb-del]'); if (b) b.focus(); }
+    applyFbVisibility();
   };
   _fbConfirm = done;
   row.querySelector('.fb-cf-no').addEventListener('click', ev => {
@@ -9424,6 +9571,7 @@ function applyFbVisibility() {
   // Rows just hidden by the filter drop out of the selection: the strip
   // must never count something the user can no longer see.
   syncFbSel();
+  if (_fbWindow) _fbWindow.refresh();
 }
 function applyFbFilter() { applyFbVisibility(); }
 
@@ -9470,8 +9618,9 @@ function askFbRename(row, fullPath, name, type) {
     row.classList.remove('fb-edit');
     row.innerHTML = restore;
     wireFbRow(row, fullPath, name, type);
-    applyFbVisibility();
+    // Focus pins the button while the viewport is updated after Escape.
     if (hadFocus) { let b = row.querySelector('[data-fb-ren]'); if (b) b.focus(); }
+    applyFbVisibility();
   };
   _fbConfirm = done;
   let commit = () => {
@@ -9720,16 +9869,17 @@ function fbBulkDownload() {
   if (why && /already running/.test(why)) { showToast(why, 'warn'); return; }
   let skipped = fbSelected().length - items.length;
   if (skipped) showToast('Folders can’t be downloaded — skipping ' + skipped + '.', 'warn');
-  let id = p.id, done = 0, stopped = null;
+  let id = p.id, sid = p.sid, done = 0, stopped = null, unverified = 0;
   let step = () => {
     if (done >= items.length || stopped) return Promise.resolve();
     let it = items[done];
+    if (panes[id] !== p || p.sid !== sid) { stopped = it.name; return Promise.resolve(); }
     $('fbSelN').textContent = 'Downloading ' + (done + 1) + '/' + items.length +
                               ' — ' + it.name;
     // startFastDownload resolves once the pane's slot is free again; a
     // short settle keeps the queue moving instead of showing each
     // "Download complete" for two seconds.
-    return startFastDownload(id, it.path, {settleDelay: 250})
+    return startFastDownload(id, it.path, {settleDelay: 250, unverified: () => { unverified++; }})
       .then(ok => {
         if (!ok) { stopped = it.name; return; }
         done++;
@@ -9739,7 +9889,10 @@ function fbBulkDownload() {
   step().then(() => {
     if (stopped) {
       showToast('Stopped at ' + stopped + ' — downloaded ' + done +
-                ' of ' + items.length + '.', 'err');
+                ' of ' + items.length + '.' +
+                (unverified ? ' Some downloads may be incomplete.' : ''), 'err');
+    } else if (unverified) {
+      showToast('Older server — ' + unverified + ' of ' + done + ' downloads may be incomplete.', 'warn');
     } else {
       showToast('Downloaded ' + done + (done === 1 ? ' file' : ' files'), 'ok');
     }

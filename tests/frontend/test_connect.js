@@ -5705,9 +5705,6 @@ test('upload mid-stream drop reports the percentage reached (onprogress chain)',
   cleanup(env);
 });
 
-// finalize succeeded the upload (200) but the move into cwd failed — the
-// banner must say bytes landed, not bare "Upload failed", and must not
-// leak "$HOME" or the raw server string.
 // ── Upload in pieces ─────────────────────────────────────────────────
 // A corporate proxy / VPN cut one long POST mid-body every time; the
 // file now goes up in pieces, each retried on its own, resumed from the
@@ -6149,10 +6146,10 @@ test('upload: an older server (no upload_chunks) still gets the whole file in on
   cleanup(env);
 });
 
-test('upload finalize failure reports bytes-landed without jargon', async () => {
+test('unconfirmed move identifies both possible locations and explains why', async () => {
   const env = await mkEnv([
     {action: 'config', response: {restrict_hosts: false, connections: []}},
-    {action: 'upload_finalize', response: {error: 'control socket not ready'}},
+    {action: 'upload_finalize', status: 502, response: {error: 'control socket not ready'}},
   ]);
   const win = env.win;
   win.XMLHttpRequest = class {
@@ -6167,12 +6164,16 @@ test('upload finalize failure reports bytes-landed without jargon', async () => 
   win.handleUpload(p.id, {files: [{name: 'doc.pdf', size: 10}], value: ''});
   await sleep(20);
   const text = p.el.querySelector('[data-upload-progress] .upload-progress-text');
-  // The bytes are in $HOME/<tmp>; the banner now names that file AND the
-  // server's reason ("control socket not ready" here) instead of a fixed
-  // sentence about "the current directory".
-  ok(/^Upload failed: saved to your home folder as \.websh-tmp-[a-z0-9-]+, but the connection to the host is not ready yet$/.test(text.textContent),
-     'finalize-fail message; got ' + JSON.stringify(text.textContent));
-  ok(text.textContent.indexOf('$HOME') === -1, 'no $HOME jargon');
+  // A 502 can arrive after the move. Do not retry it or promise the
+  // staging file is still there; give the user both paths to check.
+  const calls = env.log.filter(r => r.action === 'upload_finalize');
+  ok(calls.length === 1, 'never repeat a move with an ambiguous outcome');
+  const msg = text.textContent;
+  ok(/Move unconfirmed/i.test(msg) && /current directory/i.test(msg) &&
+     /home folder/i.test(msg) && calls.length && msg.includes(calls[0].body.tmp), 'where to look; got ' + msg);
+  ok(!/saved to|upload complete/i.test(msg), 'no promise about the final file location');
+  ok(/connection.*not ready/i.test(msg), 'plain-language reason; got ' + msg);
+  ok(msg.indexOf('$HOME') === -1, 'no $HOME jargon');
   ok(text.textContent.indexOf('control socket') === -1, 'no raw server string');
   cleanup(env);
 });
@@ -6283,7 +6284,7 @@ test('the X on a failed upload banner dismisses it and keeps the staged file', a
   // X stayed visible for 6 s and clicking it POSTed upload_cancel for
   // that exact tmp file - the only copy - which the server deleted.
   const plan = FB_PLAN(FB_ENTRIES, '/home/alice').concat([
-    {action: 'upload_finalize', response: {error: 'Permission denied'}},
+    {action: 'upload_finalize', status: 403, response: {error: 'Permission denied'}},
     {action: 'upload_cancel', response: {ok: true}},
   ]);
   const env = await mkEnv(plan); const win = env.win;
@@ -6568,19 +6569,6 @@ test('isolate_storage reloads settings from the path-scoped key', async () => {
      'settings read from the path-scoped key; got ' + win.settings.fontSize);
   ok(win.fontSizeVal === 19,
      'fontSize alias re-derived from path-scoped settings; got ' + win.fontSizeVal);
-  cleanup(env);
-});
-
-// =====================================================================
-// The client-side upload-mv collision loop must build name(1), name(2)
-// from the original name, not strip a "(...)" suffix (which mangled real
-// names with parentheses). Mirrors the server-side finalize fix.
-test('makeUploadMvCmd builds the collision counter from the original name', async () => {
-  const env = await mkEnv([{action: 'config', response: {restrict_hosts: false, connections: []}}]);
-  const win = env.win;
-  const cmd = win.makeUploadMvCmd('report(final)', '.websh-tmp-x');
-  ok(cmd.indexOf('o="$f"') !== -1, 'uses original-name loop; got ' + cmd);
-  ok(cmd.indexOf('${f%(*)}') === -1, 'no fragile suffix-strip; got ' + cmd);
   cleanup(env);
 });
 
@@ -8484,7 +8472,7 @@ test('bulk download: the second file starts once the first has settled', async (
     let sent = false;
     return Promise.resolve({
       ok: true, status: 200,
-      headers: {get: h => h === 'Content-Length' ? '4' : null},
+      headers: new Headers({'Content-Length': '4', 'Content-Type': 'application/octet-stream'}),
       body: {getReader: () => ({
         read: () => Promise.resolve(sent ? {done: true}
           : (sent = true, {done: false, value: new Uint8Array([1, 2, 3, 4])})),
@@ -8558,7 +8546,7 @@ test('a failed move after upload says where the file is and why', async () => {
 
 test('file browser: an upload whose move fails shows the server reason in the strip', async () => {
   const plan = FB_PLAN(FB_ENTRIES, '/home/alice').concat([
-    {action: 'upload_finalize', response: {error: 'no such file or directory'}},
+    {action: 'upload_finalize', status: 404, response: {error: 'no such file or directory'}},
   ]);
   const env = await mkEnv(plan); const win = env.win;
   okXhr(win);

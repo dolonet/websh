@@ -69,6 +69,23 @@ For manual control (e.g. custom config path), start it on the socket
 WEBSH_CONFIG=/path/to/websh.json WEBSH_SOCKET=/path/to/websh.sock nohup python3 server.py &
 ```
 
+PHP tries the requested operation directly. Only a failed connection
+before sending any data triggers a locked auto-start. HTTP errors,
+timeouts and lost replies never cause the proxy to replay a request.
+
+For JSON requests PHP checks the declared length and caps the actual
+read. The limit in bytes comes from `WEBSH_MAX_BODY_SIZE`, then
+`MAX_BODY_SIZE`, then `server.MAX_BODY_SIZE` in `websh.json` (8 MiB
+by default). Sealed requests have extra room for base64 and upload
+pieces, matching Python. Plain uploads stream separately, including
+the text fallback. Set request limits at the web server and in PHP
+too. They may buffer a body before the script runs. Leave room in
+PHP's memory limit for the body and curl's copy. If you run Python
+separately, keep the limits in sync and restart it after changes.
+For installations that require the config file, set
+`WEBSH_CONFIG_REQUIRED=1` in PHP's environment. The proxy passes
+that setting to the backend it starts.
+
 ### Keep PHP patched
 
 In this layout PHP is part of websh's attack surface: every API call —
@@ -167,25 +184,111 @@ publishing it externally.
 
 ## systemd
 
+For a **new** installation, use a trusted, reviewed release in a
+directory controlled by the administrator. Both layouts below use a
+dedicated service account. Run the provisioning commands as root.
+Keep the code, unit, drop-ins and installer root-owned in directories
+the service cannot replace or write. Never run a script as root from
+the service account's checkout.
+
 ```bash
-# Create a dedicated user
-useradd -r -s /bin/false websh
+useradd -r -U -s /bin/false websh
+install -m 0644 websh.service /etc/systemd/system/websh.service
+# Optional, on Debian/Ubuntu, if you want the vault or sealed traffic
+apt install python3-cryptography
+```
 
-mkdir -p /opt/websh
-# Copy the backend, the frontend, AND the assets/ dir (the logo lives
-# there; without it index.html 404s on assets/websh-logo.svg).
-cp -r server.py index.html websh.js assets/ /opt/websh/
+Choose one of the following two layouts. Review the
+[service settings](#service-settings) before starting the service,
+especially if a configuration file must be present.
 
-# Install the one optional dependency so the encrypted credential vault
-# can be enabled (it ships off by default). On Debian/Ubuntu the system
-# Python is externally managed (PEP 668), so use the distro package rather
-# than a system-wide pip; skipping this is non-fatal — the server still
-# runs and the saved-credential UI just stays hidden.
-apt install python3-cryptography   # or: pip install --break-system-packages -r requirements.txt
+### Copy-only installation
 
-cp websh.service /etc/systemd/system/
+No Git or deployment script is needed. The supplied unit uses this
+path by default. Keep a separate trusted copy of the previous release
+for manual rollback. When updating, stop the service before replacing
+the files and start it again once all files are in place.
+
+```bash
+install -d -m 0755 /opt/websh /opt/websh/assets
+install -m 0644 server.py index.html websh.js /opt/websh/
+install -m 0644 assets/websh-logo.svg /opt/websh/assets/
+systemctl daemon-reload
 systemctl enable --now websh
 ```
+
+### Managed releases and rollback
+
+`scripts/deploy.sh` supports only the single `websh.service` in this
+layout. It never adopts a checkout or a copy-only installation, reads
+rollback data from the service's state directory, or replaces the
+installed unit. Existing systems need a planned migration. Keep the
+old files, unit, configuration and data backed up, review the new
+unit and overrides, and arrange a way back before changing paths.
+The first managed release has no managed predecessor. Legacy
+`WEBSH_APP_DIR`, `WEBSH_STATE_DIR` and `WEBSH_UNIT` overrides are
+refused to avoid updating the wrong installation.
+
+For a new installation, set `TRUSTED_ORIGIN` to the reviewed Git
+remote. Use a separate account for fetching and reading Git objects.
+Protect its home, repository and credentials from the service user.
+The installer requires Bash, Git, curl, runuser, flock and GNU coreutils.
+
+```bash
+useradd -r -U -d /var/lib/websh-deploy -s /bin/false websh-deploy
+install -d -m 0700 -o websh-deploy -g websh-deploy /var/lib/websh-deploy
+install -d -m 0755 /opt/websh-managed /etc/systemd/system/websh.service.d
+install -m 0700 scripts/deploy.sh /usr/local/sbin/websh-deploy
+(cd / && umask 077 && runuser -u websh-deploy -- git clone --bare \
+  "${TRUSTED_ORIGIN:?set the trusted remote first}" /var/lib/websh-deploy/repo.git)
+cat >/etc/systemd/system/websh.service.d/release.conf <<'EOF'
+[Service]
+ExecStart=
+ExecStart=/usr/bin/python3 /opt/websh-managed/current/server.py
+EOF
+systemctl daemon-reload
+```
+
+Set `EXPECTED_SHA` to the **full 40-character commit ID** approved for
+release, obtained independently of the server's checkout. The installer
+requires an exact match to the fetched `origin/main`. It checks the
+four runtime files against their Git blobs, records SHA-256 checksums
+under `/opt/websh-managed/<commit>/`, then switches `current` atomically
+and restarts the service. Changes to the installer, unit or drop-ins
+always require separate review and installation by the administrator.
+
+```bash
+/usr/local/sbin/websh-deploy "${EXPECTED_SHA:?set the approved commit first}"
+systemctl enable websh   # after the first successful deployment
+```
+
+By default the probe uses loopback port 8765. Set `WEBSH_PORT` for
+a different port or `WEBSH_SOCKET` for an absolute Unix socket path.
+When using header authentication pass the header **name** in
+`WEBSH_AUTH_HEADER`. The probe expects HTTP 401 without an identity,
+then uses a synthetic identity to check the served files. These
+variables configure the probe only. Match the unit's settings and use
+the same variables for rollback. For example, on a socket with header
+authentication, a rollback would be
+
+```bash
+WEBSH_SOCKET=/var/lib/websh/websh.sock WEBSH_AUTH_HEADER=Remote-User \
+  /usr/local/sbin/websh-deploy rollback
+```
+
+A failed readiness check leaves the selected release in place.
+Inspect the journal locally. To revert, run
+`/usr/local/sbin/websh-deploy rollback` with the same probe settings.
+It verifies the protected `previous` release against its checksums and
+switches back without fetching. This only reverts code. If a switch
+is interrupted, inspect `current` before choosing a command. The next
+invocation repairs the rollback link under the deployment lock before
+processing that command. If `current` already points to the intended
+release, another rollback would select the release you just left.
+Review old releases periodically for disk usage and keep both `current` and
+`previous` targets intact.
+
+### Service settings
 
 Unlike the PHP path — where `api.php` computes a config path and passes it
 to the backend — `server.py` under systemd does **not** auto-detect
@@ -198,7 +301,8 @@ outside any web root):
 mkdir -p /etc/websh        # then create /etc/websh/websh.json
 systemctl edit websh       # add, under [Service]:
 #   Environment=WEBSH_CONFIG=/etc/websh/websh.json
-systemctl restart websh
+#   Environment=WEBSH_CONFIG_REQUIRED=1    # refuse startup without the file
+systemctl restart websh    # only if already installed and running
 ```
 
 The bundled unit also pins `PORT`/`HOST`; change them there (or via
@@ -224,26 +328,45 @@ in `/etc/ssh/ssh_known_hosts`: the service user has no writable
 
 ### Multiple instances
 
-Run several isolated websh instances on one box (per team, per
-environment) with the template unit — one env file per instance,
-no unit editing:
+Install the application files as in the copy-only layout. Skip starting
+the single service if you only need the template.
+The template uses the copy-only path and keeps the original shared
+`websh` account for compatibility. Separate ports and data paths alone
+do **not** prevent one instance from reading another's data. For teams
+with different trust levels, provision separate users and groups
+**before first start**. For example, the following creates a drop-in
+for each new instance. Use simple instance names valid in account names.
 
 ```bash
-cp websh@.service /etc/systemd/system/
-install -d /etc/websh
-printf 'PORT=8766\n' > /etc/websh/staging.env
-printf 'PORT=8767\nWEBSH_CONFIG=/etc/websh/lab.json\n' > /etc/websh/lab.env
+install -m 0644 websh@.service /etc/systemd/system/websh@.service
+install -d -m 0755 /etc/websh
+for name in staging lab; do
+    useradd -r -U -s /bin/false "websh-$name"
+    dir="/etc/systemd/system/websh@$name.service.d"
+    install -d -m 0755 "$dir"
+    printf '[Service]\nUser=websh-%s\nGroup=websh-%s\nStateDirectoryMode=0700\nLogsDirectoryMode=0700\n' \
+        "$name" "$name" >"$dir/identity.conf"
+done
+(umask 077
+ printf 'PORT=8766\n' >/etc/websh/staging.env
+ printf 'PORT=8767\n' >/etc/websh/lab.env)
+systemctl daemon-reload
 systemctl enable --now websh@staging websh@lab
 ```
 
-`PORT` is the one knob every instance must set (they collide on the
-default otherwise); anything from
-[`configuration.md`](configuration.md) can go in the env file. Each
-instance gets its own writable state under `/var/lib/websh-<name>`
-(`StateDirectory=websh-%i`) — point `WEBSH_CREDS_PATH` there when
-enabling the vault. A missing env file fails the unit loudly instead
-of booting a misconfigured instance. The single-instance
-`websh.service` remains the default path for one-box deployments.
+Each instance requires its own root-controlled `/etc/websh/<name>.env`
+and a distinct port or Unix socket. See
+[`configuration.md`](configuration.md) for the available settings.
+The writable paths are `/var/lib/websh-<name>` and
+`/var/log/websh-<name>`. Keep any `WEBSH_CONFIG` file root-owned
+and readable only by the intended instance's group (mode 0640).
+Separate users do not protect a loopback TCP port from local clients.
+On hosts with untrusted local users, use private per-user sockets and
+a trusted proxy that can connect under the corresponding account.
+
+For existing instances, review state, log, key and configuration file
+ownership and plan a maintenance window before changing identities.
+systemd may change ownership of existing state and log trees on start.
 
 ## HTTPS via reverse proxy
 
