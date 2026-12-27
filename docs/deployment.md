@@ -69,6 +69,23 @@ For manual control (e.g. custom config path), start it on the socket
 WEBSH_CONFIG=/path/to/websh.json WEBSH_SOCKET=/path/to/websh.sock nohup python3 server.py &
 ```
 
+PHP tries the requested operation directly. Only a failed connection
+before sending any data triggers a locked auto-start. HTTP errors,
+timeouts and lost replies never cause the proxy to replay a request.
+
+For JSON requests PHP checks the declared length and caps the actual
+read. The limit in bytes comes from `WEBSH_MAX_BODY_SIZE`, then
+`MAX_BODY_SIZE`, then `server.MAX_BODY_SIZE` in `websh.json` (8 MiB
+by default). Sealed requests have extra room for base64 and upload
+pieces, matching Python. Plain uploads stream separately, including
+the text fallback. Set request limits at the web server and in PHP
+too. They may buffer a body before the script runs. Leave room in
+PHP's memory limit for the body and curl's copy. If you run Python
+separately, keep the limits in sync and restart it after changes.
+For installations that require the config file, set
+`WEBSH_CONFIG_REQUIRED=1` in PHP's environment. The proxy passes
+that setting to the backend it starts.
+
 ### Keep PHP patched
 
 In this layout PHP is part of websh's attack surface: every API call —

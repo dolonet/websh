@@ -57,6 +57,8 @@ class Echo(BaseHTTPRequestHandler):
 
     def _reply(self):
         parsed = urllib.parse.urlsplit(self.path)
+        if os.environ.get("STUB_MARK"):
+            print(self.command, parsed.path, flush=True)
         query = urllib.parse.parse_qs(parsed.query)
         if (parsed.path == "/api/stream"
                 and query.get("session_id") == ["stream_probe"]):

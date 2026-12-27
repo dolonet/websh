@@ -54,8 +54,8 @@ $WEBSH_CONFIG = getenv('WEBSH_CONFIG') ?: dirname(__FILE__) . '/../../websh.json
 // smuggle path segments or query metacharacters into the backend URL.
 // /D pins $ to the very end — without it PCRE's $ matches before a
 // trailing \n, letting action=config%0a smuggle a raw LF into the
-// request line on old libcurl. Gate sits BEFORE ensure_backend so
-// garbage requests can't trigger the ping/auto-start machinery.
+// request line on old libcurl. Reject it before any backend connection
+// or auto-start.
 if (!preg_match('/^[a-z_]{1,32}$/D', $action)) {
     header('HTTP/1.1 404 Not Found');
     echo '{"error":"unknown action"}';
@@ -114,9 +114,6 @@ if ($problem !== '') {
 }
 // Only the Host header sees this; the connection goes to the socket.
 $BACKEND = 'http://localhost';
-
-// Auto-start: launch server.py if it's not running.
-ensure_backend($BACKEND, $WEBSH_CONFIG, $WEBSH_SOCKET);
 
 // Forward the browser's full query string (the backend ignores the
 // redundant `action` parameter). Rebuilding per-action parameter lists
@@ -266,14 +263,76 @@ function release_curl($ch) {
     if (PHP_VERSION_ID < 80000) curl_close($ch);
 }
 
-function ping_backend($backend) {
-    $ch = backend_curl($backend . '/api/ping');
-    curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-    curl_setopt($ch, CURLOPT_TIMEOUT, 2);
-    curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 1);
-    $ok = curl_exec($ch) !== false;
+// Try the actual request first. ONLY a failed connect on a fresh handle
+// can trigger auto-start. An HTTP error, a timeout or losing the response
+// could all mean a command already ran. Never rewind an upload.
+function backend_exec($ch, $in = null) {
+    global $BACKEND, $WEBSH_CONFIG, $WEBSH_SOCKET;
+    $result = curl_exec($ch);
+    if ($result !== false || curl_errno($ch) !== CURLE_COULDNT_CONNECT
+            || curl_getinfo($ch, CURLINFO_REQUEST_SIZE) !== 0
+            || curl_getinfo($ch, CURLINFO_RESPONSE_CODE) !== 0
+            || ($in !== null && ftell($in) !== 0)) {
+        return $result;
+    }
+    ensure_backend($BACKEND, $WEBSH_CONFIG, $WEBSH_SOCKET);
+    clearstatcache(true);
+    $problem = socket_path_problem($WEBSH_SOCKET);
+    if ($problem !== '') config_error($problem);
+    return curl_exec($ch);
+}
+
+// Called under the start lock, never on a healthy request. A present
+// socket could be stale. Conversely even an HTTP error or a timeout is
+// insufficient evidence that it is safe to start another server.
+function backend_unreachable($backend) {
+    $ch = backend_curl($backend);
+    curl_setopt($ch, CURLOPT_CONNECT_ONLY, true);
+    curl_setopt($ch, CURLOPT_TIMEOUT, 1);
+    $failed = curl_exec($ch) === false && curl_errno($ch) === CURLE_COULDNT_CONNECT;
     release_curl($ch);
-    return $ok;
+    return $failed;
+}
+
+function body_error($status, $message) {
+    http_response_code($status);
+    header('Content-Type: application/json');
+    echo json_encode(array('error' => $message));
+    exit;
+}
+
+// Match server.py's knob order and SEALED_MAX_BODY. A sealed frame
+// can hold an upload piece even with a small control-body limit.
+// Plain uploads (including text pieces) stream via proxy_upload.
+function json_body($sealed) {
+    global $WEBSH_CONFIG;
+    $n = getenv('WEBSH_MAX_BODY_SIZE');
+    if ($n === false) $n = getenv('MAX_BODY_SIZE');
+    if ($n === false && @is_file($WEBSH_CONFIG)) {
+        $config = json_decode((string) @file_get_contents($WEBSH_CONFIG), true);
+        $n = $config['server']['MAX_BODY_SIZE'] ?? null;
+    }
+    $default = 8 * 1024 * 1024;
+    $valid = is_int($n) || (is_string($n) && preg_match('/^[+-]?[0-9]+$/D', trim($n)));
+    $limit = $valid ? max(0, (int) $n) : $default;
+    // Leave room for base64 expansion and the extra byte on 32-bit PHP.
+    $limit = min($limit, intdiv(PHP_INT_MAX, 4) - 65536);
+    if ($sealed) $limit = intdiv((max($limit, $default) + 65536) * 4, 3) + 1024;
+
+    $size = $_SERVER['CONTENT_LENGTH'] ?? null;
+    if ($size !== null) {
+        if (!preg_match('/^[0-9]+$/D', (string) $size)) body_error(400, 'invalid Content-Length');
+        if ((int) $size > $limit) body_error(413, 'request body too large');
+        $limit = (int) $size;
+    }
+    // A missing or dishonest Content-Length must not bypass the limit.
+    $body = @file_get_contents('php://input', false, null, 0, $limit + 1);
+    if ($body === false) body_error(400, 'cannot read request body');
+    if (strlen($body) > $limit) body_error(413, 'request body too large');
+    if ($size !== null && strlen($body) !== (int) $size) {
+        body_error(400, 'client sent fewer bytes than Content-Length');
+    }
+    return $body;
 }
 
 // Generic JSON-endpoint passthrough. Forwards REQUEST_METHOD, the full
@@ -293,7 +352,7 @@ function proxy_pass($url) {
     $extra = array();
     if ($method === 'POST') {
         curl_setopt($ch, CURLOPT_POST, true);
-        curl_setopt($ch, CURLOPT_POSTFIELDS, file_get_contents('php://input'));
+        curl_setopt($ch, CURLOPT_POSTFIELDS, json_body(false));
         $extra[] = 'Content-Type: application/json';
         $timeout = 30;
     } elseif ($method === 'DELETE') {
@@ -306,7 +365,7 @@ function proxy_pass($url) {
     curl_setopt($ch, CURLOPT_HTTPHEADER, backend_headers($extra));
     curl_setopt($ch, CURLOPT_TIMEOUT, $timeout);
     curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 5);
-    $resp = curl_exec($ch);
+    $resp = backend_exec($ch);
     $code = curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
     $err  = curl_error($ch);
     release_curl($ch);
@@ -346,7 +405,7 @@ function proxy_upload($url) {
     )));
     curl_setopt($ch, CURLOPT_TIMEOUT, 0);
     curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 5);
-    $resp = curl_exec($ch);
+    $resp = backend_exec($ch, $in);
     $code = curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
     $err  = curl_error($ch);
     release_curl($ch);
@@ -392,7 +451,7 @@ function proxy_download($url) {
         if (connection_aborted()) return 0;
         return strlen($data);
     });
-    $ok = curl_exec($ch);
+    $ok = backend_exec($ch);
     $err = curl_error($ch);
     release_curl($ch);
     if (!$sent_headers) {
@@ -417,7 +476,7 @@ function proxy_delete($url) {
     curl_setopt($ch, CURLOPT_HTTPHEADER, backend_headers());
     curl_setopt($ch, CURLOPT_TIMEOUT, 10);
     curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 5);
-    $resp = curl_exec($ch);
+    $resp = backend_exec($ch);
     $code = curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
     $err  = curl_error($ch);
     release_curl($ch);
@@ -510,7 +569,7 @@ function proxy_stream($url) {
         if (connection_aborted()) return 0;
         return strlen($data);
     });
-    $ok = curl_exec($ch);
+    $ok = backend_exec($ch);
     $err = curl_error($ch);
     release_curl($ch);
     if (!$sent_headers) {
@@ -547,7 +606,7 @@ function proxy_sealed($url) {
     $sent_headers = false;
     $ch = backend_curl($url);
     curl_setopt($ch, CURLOPT_POST, true);
-    curl_setopt($ch, CURLOPT_POSTFIELDS, file_get_contents('php://input'));
+    curl_setopt($ch, CURLOPT_POSTFIELDS, json_body(true));
     curl_setopt($ch, CURLOPT_RETURNTRANSFER, false);
     curl_setopt($ch, CURLOPT_HEADER, false);
     curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 5);
@@ -581,7 +640,7 @@ function proxy_sealed($url) {
         if (connection_aborted()) return 0;
         return strlen($data);
     });
-    $ok = curl_exec($ch);
+    $ok = backend_exec($ch);
     $err = curl_error($ch);
     release_curl($ch);
     if (!$sent_headers) {
@@ -592,38 +651,44 @@ function proxy_sealed($url) {
 }
 
 function ensure_backend($backend, $config_path, $socket) {
-    if (ping_backend($backend)) return;
-
     // Lock to prevent double-start. It sits next to the socket, not in
     // the system temp dir: with a shared /tmp every account on the host
     // would contend for one lock file owned by whoever created it.
-    $lock = @fopen($socket . '.lock', 'c');
+    $lock = @fopen($socket . '.lock', 'ce');
     if (!$lock) {
         config_error('cannot create the auto-start lock next to the backend '
             . 'socket; its directory must be writable by this account');
     }
-    if (!flock($lock, LOCK_EX | LOCK_NB)) {
-        fclose($lock);
-        usleep(1500000);
-        ping_backend($backend);
-        return;
+    // Other workers wait for the same starter. Bound the wait even if
+    // a worker stalls and never releases the lock.
+    $deadline = microtime(true) + 5;
+    while (!flock($lock, LOCK_EX | LOCK_NB)) {
+        if (microtime(true) >= $deadline) { fclose($lock); return; }
+        usleep(50000);
     }
 
-    // Re-check after acquiring lock.
-    if (ping_backend($backend)) { flock($lock, LOCK_UN); fclose($lock); return; }
+    clearstatcache(true);
+    $problem = socket_path_problem($socket);
+    if ($problem !== '') config_error($problem);
 
     $script = dirname(__FILE__) . '/server.py';
-    if (file_exists($script)) {
-        // WEBSH_SOCKET makes the spawned server.py listen on the socket
-        // this proxy connects to instead of a loopback TCP port.
+    if (is_file($script) && function_exists('exec') && backend_unreachable($backend)) {
+        // FastCGI parameters seen by getenv need not be inherited by a
+        // spawned process. Forward explicit settings, including "0".
+        $env = '';
+        foreach (array('WEBSH_CONFIG_REQUIRED', 'WEBSH_MAX_BODY_SIZE', 'MAX_BODY_SIZE') as $key) {
+            $value = getenv($key);
+            if ($value !== false) $env .= $key . '=' . escapeshellarg($value) . ' ';
+        }
         $cmd = sprintf(
-            'WEBSH_CONFIG=%s WEBSH_SOCKET=%s nohup python3 %s </dev/null >/dev/null 2>&1 &',
+            '%sWEBSH_CONFIG=%s WEBSH_SOCKET=%s nohup python3 %s </dev/null >/dev/null 2>&1 &',
+            $env,
             escapeshellarg($config_path),
             escapeshellarg($socket),
             escapeshellarg($script)
         );
         exec($cmd);
-        usleep(800000);
+        while (microtime(true) < $deadline && backend_unreachable($backend)) usleep(50000);
     }
 
     flock($lock, LOCK_UN);

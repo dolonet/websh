@@ -514,7 +514,7 @@ network). The page's interval can be shortened for tests with
 See [Sealed channel](#sealed-channel) below.
 
 ### GET /api/ping
-Liveness (also used by the PHP shim's auto-start probe). Reply:
+Liveness. Reply:
 `{"ok": true, "version": str, "proto": int}`.
 
 ## Static files

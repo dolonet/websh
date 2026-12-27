@@ -301,9 +301,8 @@ WEBSH_AUTH_HEADER=Remote-User
 
 and websh enforces what the proxy established:
 
-- every request **except `/api/ping`** (docker healthchecks, the PHP
-  shim's auto-start probe) requires the header → `401` otherwise —
-  including the static files;
+- every request **except `/api/ping`** (used for health checks)
+  requires the header → `401` otherwise, including the static files;
 - the header is read **only from `TRUSTED_PROXIES` peers** — the same
   trust rule as `X-Forwarded-For` — so a client that reaches the
   backend directly cannot mint identities and is simply
