@@ -313,6 +313,12 @@ Guards include backend `test_transfer_integrity.py`, frontend
 `test_upload_placement.js` and `unconfirmed move identifies both possible
 locations and explains why`.
 
+**O13. The tmux export bounds memory during capture.** A single long
+line can exceed the tail limit. Drain both pipes, retain the newest
+bytes and mark any truncation. Slicing a fully buffered reply still
+exposes the server to memory exhaustion.
+Guarded by backend `TestTmuxCapture`.
+
 ## Layout and tabs
 
 **U1. A pane in a hidden tab is never fitted to its hidden box.**

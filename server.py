@@ -342,19 +342,10 @@ def _wait_fd(fd, timeout, write=False):
 # separately and is bounded by MAX_UPLOAD_SIZE instead.
 MAX_BODY_SIZE = _int_env("MAX_BODY_SIZE", str(8 * 1024 * 1024))
 
-# Ceilings for /api/tmux_capture. A persistent session's tmux scrollback
-# can be enormous — history-limit is clamped only at 10M lines — and the
-# capture is buffered whole into server RAM before it is written out, so
-# an unbounded capture is a memory-exhaustion lever (the endpoint is also
-# unauthenticated beyond the session id). The line cap bounds what tmux
-# emits at the source (capture-pane -S -<N> keeps the most recent N lines
-# of history); the byte cap is the absolute ceiling against pathological
-# long lines. Output past either limit is truncated to the most recent
-# content with a marker line prepended so the export isn't silently
-# misleading.
-# max(1, …): a 0/negative override would otherwise break the tmux command
-# (`-S -0` / `-S --5`) or, for the byte cap, silently keep the whole buffer
-# (Python's data[-0:] is data[0:], i.e. everything) — defeating the cap.
+# Bound the history requested from tmux and the bytes retained while
+# reading it. A line limit alone cannot bound the output of capture-pane
+# -J, which joins wrapped lines. Both limits must be strictly positive:
+# -S -0 / -S --5 are not useful, and data[-0:] keeps the entire input.
 MAX_TMUX_CAPTURE_LINES = max(1, _int_env("WEBSH_TMUX_CAPTURE_LINES", "100000"))
 MAX_TMUX_CAPTURE_BYTES = max(1, _int_env("WEBSH_TMUX_CAPTURE_BYTES",
                                          str(16 * 1024 * 1024)))
@@ -2269,6 +2260,60 @@ def _kill_reap(proc):
         pass
 
 
+def _tmux_capture_tail(proc, limit, timeout):
+    """Drain both pipes under one deadline, retaining only the newest
+    stdout bytes and the start of any error. subprocess.run with
+    capture_output would allocate the entire scrollback before slicing."""
+    deadline = time.monotonic() + timeout
+    tail = io.BytesIO()
+    truncated = False
+    errors = bytearray()
+    with selectors.DefaultSelector() as sel:
+        sel.register(proc.stdout, selectors.EVENT_READ)
+        sel.register(proc.stderr, selectors.EVENT_READ)
+        while sel.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(proc.args, timeout)
+            for key, _ in sel.select(remaining):
+                chunk = os.read(key.fd, 64 * 1024)
+                if not chunk:
+                    sel.unregister(key.fd)
+                    continue
+                if key.fileobj is proc.stderr:
+                    # Continue draining after the diagnostic prefix fills:
+                    # a blocked stderr write would also stop stdout.
+                    errors.extend(chunk[:4096 - len(errors)])
+                    continue
+                # Grow only as needed. Once full, wrap and overwrite the
+                # oldest bytes rather than shifting the whole buffer.
+                if len(chunk) > limit:
+                    chunk = chunk[-limit:]
+                    truncated = True
+                room = limit - tail.tell()
+                if len(chunk) > room:
+                    tail.write(chunk[:room])
+                    tail.seek(0)
+                    chunk = chunk[room:]
+                    truncated = True
+                tail.write(chunk)
+
+    # Closing both pipes does not mean the child has exited.
+    code = proc.wait(timeout=max(0, deadline - time.monotonic()))
+    if code != 0:
+        msg = errors.decode("utf-8", "replace").strip()[:300]
+        return None, "tmux exit %d: %s" % (code, msg)
+    if not truncated:
+        return tail.getvalue(), None
+    marker = ("[websh: capture truncated to the last %d bytes]\n"
+              % limit).encode("utf-8")
+    # The next write position is the oldest byte. Join the marker and
+    # both spans in one allocation, with no intermediate full-size copy.
+    pos = tail.tell()
+    buf = tail.getbuffer()
+    return b"".join((marker, buf[pos:], buf[:pos])), None
+
+
 def _vault_available():
     """True when the encrypted credential vault can serve requests."""
     return HAS_CRYPTOGRAPHY and WEBSH_VAULT_ENABLE and not _vault_disabled
@@ -3539,21 +3584,22 @@ class SSHSession(object):
         tname = "websh-" + self.slot_id
         remote_cmd = (self.tmux_cmd + " capture-pane -p -J -S -" +
                       str(MAX_TMUX_CAPTURE_LINES) + " -t " + tname)
-        proc, err = self._mux_run(remote_cmd, 30, "tmux capture timeout")
-        if err:
-            return None, err
-        if proc.returncode != 0:
-            err = proc.stderr.decode("utf-8", "replace").strip()[:300]
-            return None, "tmux exit %d: %s" % (proc.returncode, err)
-        data = proc.stdout
-        if len(data) > MAX_TMUX_CAPTURE_BYTES:
-            # Absolute byte ceiling regardless of line count (pathological
-            # very long lines). Keep the tail — the freshest scrollback —
-            # and flag the truncation so the export isn't misleading.
-            marker = ("[websh: capture truncated to the last %d bytes]\n"
-                      % MAX_TMUX_CAPTURE_BYTES).encode("utf-8")
-            data = marker + data[-MAX_TMUX_CAPTURE_BYTES:]
-        return data, None
+        proc = None
+        try:
+            proc = subprocess.Popen(
+                self._mux_argv(remote_cmd), stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            return _tmux_capture_tail(proc, MAX_TMUX_CAPTURE_BYTES, 30)
+        except subprocess.TimeoutExpired:
+            return None, "tmux capture timeout"
+        except Exception as e:
+            return None, "ssh error: " + (str(e) or repr(e))
+        finally:
+            if proc is not None:
+                if proc.returncode is None:
+                    _kill_reap(proc)
+                proc.stdout.close()
+                proc.stderr.close()
 
     def reset_mouse_reporting(self):
         """Explicit recovery of a pane left in application mouse mode.
@@ -6590,7 +6636,13 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/plain; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
-        self.wfile.write(data)
+        # Each sealed write becomes a separate encrypted, base64-encoded
+        # frame. Bound that temporary storage too, keeping the same plain
+        # Content-Length and byte stream.
+        view = memoryview(data)
+        step = 256 * 1024
+        for start in range(0, len(view), step):
+            self.wfile.write(view[start:start + step])
 
     def _mouse_reset(self):
         """POST /api/mouse_reset: explicit, owned-pane mouse recovery."""

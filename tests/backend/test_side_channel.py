@@ -2574,19 +2574,53 @@ class TestTmuxCapture(unittest.TestCase):
         except Exception:
             pass
 
-    def _run_with(self, stdout, returncode=0):
+    def _run_with(self, stdout, returncode=0, repeat=0, stderr=b""):
+        # Keep the actual command builder and exercise real OS pipes. A
+        # local child models long lines and diagnostics without ssh/tmux.
+        session = self._fake_session()
+        argv = session._mux_argv
         seen = {}
-        def fake_run(cmd, **kw):
-            seen["cmd"] = cmd
-            class R:
-                pass
-            R.returncode = returncode
-            R.stdout = stdout
-            R.stderr = b""
-            return R()
-        with unittest.mock.patch.object(server.subprocess, "run", fake_run):
-            data, err = self._fake_session().tmux_capture()
+
+        def local_argv(remote):
+            seen["cmd"] = argv(remote)
+            writer = ("import sys\n"
+                      f"for _ in range({repeat}):\n"
+                      "    sys.stdout.buffer.write(b'x' * 65536)\n"
+                      "    sys.stderr.buffer.write(b'y' * 65536)\n"
+                      f"sys.stderr.buffer.write({stderr!r})\n"
+                      f"sys.stdout.buffer.write({stdout!r})\n"
+                      f"sys.exit({returncode})")
+            return [sys.executable, "-I", "-c", writer]
+
+        with unittest.mock.patch.object(session, "_mux_argv", local_argv):
+            data, err = session.tmux_capture()
         return data, err, seen.get("cmd")
+
+    @unittest.mock.patch.object(server, "MAX_TMUX_CAPTURE_BYTES", 65537)
+    def test_capture_memory_is_bounded_while_draining_both_pipes(self):
+        import tracemalloc
+        # The child emits 4 MiB on each stream. A limit applied only after
+        # communicate() would return the correct tail but buffer all 8 MiB.
+        tracing = tracemalloc.is_tracing()
+        if not tracing:
+            tracemalloc.start()
+        try:
+            tracemalloc.reset_peak()
+            before = tracemalloc.get_traced_memory()[0]
+            data, err, _ = self._run_with(b"tail\n", repeat=64)
+            peak = tracemalloc.get_traced_memory()[1] - before
+        finally:
+            if not tracing:
+                tracemalloc.stop()
+        self.assertIsNone(err)
+        self.assertEqual(data, b"[websh: capture truncated to the last 65537 bytes]\n"
+                         + b"x" * (65537 - 5) + b"tail\n")
+        self.assertLess(peak, 2 * 1024 * 1024, "capture buffered history or stderr")
+
+    def test_capture_preserves_remote_error_and_discards_stdout(self):
+        data, err, _ = self._run_with(b"partial", returncode=2, stderr=b"lost pane\n")
+        self.assertIsNone(data)
+        self.assertEqual(err, "tmux exit 2: lost pane")
 
     def test_capture_uses_bounded_line_range(self):
         data, err, cmd = self._run_with(b"hello\n")
