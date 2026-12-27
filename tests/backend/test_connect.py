@@ -1815,6 +1815,15 @@ class TestFailedSpawnLeavesNothingBehind(unittest.TestCase):
         self.assertEqual(after - before, set(),
                          "private key left on disk after a failed spawn")
 
+    def test_reader_start_failure_removes_the_key(self):
+        with tempfile.TemporaryDirectory() as d, \
+                unittest.mock.patch.object(tempfile, "tempdir", d), \
+                unittest.mock.patch.object(server.SSHSession, "_spawn"), \
+                unittest.mock.patch.object(server.Thread, "start", side_effect=RuntimeError("test")):
+            with self.assertRaisesRegex(RuntimeError, "test"):
+                server.SSHSession("test", "example", 22, "u", "", 80, 24, key="fixture")
+            self.assertEqual(os.listdir(d), [])
+
     def test_close_after_failed_fork_does_not_touch_a_child(self):
         # No fork happened, so there is no pid to signal: close() must
         # not try to kill/reap anything.

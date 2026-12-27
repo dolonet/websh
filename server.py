@@ -325,10 +325,14 @@ TRANSFER_IDLE_TIMEOUT = _int_env("TRANSFER_IDLE_TIMEOUT", "60")
 
 def _wait_fd(fd, timeout, write=False):
     """Block until `fd` is readable (or writable), at most `timeout`
-    seconds. Returns False on timeout."""
-    r, w, _ = select.select([] if write else [fd], [fd] if write else [],
-                            [], max(0.0, timeout))
-    return bool(r or w)
+    seconds. poll handles fd numbers beyond select's FD_SETSIZE and
+    uses no extra descriptor. A hangup also wakes us so read can drain
+    the remaining bytes before it sees EOF/EIO."""
+    poller = select.poll()
+    poller.register(fd, select.POLLOUT if write else select.POLLIN)
+    return bool(poller.poll(max(0.0, timeout) * 1000))
+
+
 # Cap on the in-memory request body for control/JSON endpoints (connect,
 # input, resize, save, tmux_options, upload_finalize/cancel, ...). Stops a
 # bogus/huge Content-Length from making the single-process server buffer
@@ -378,6 +382,7 @@ POLL_INTERVAL = 0.01          # seconds between buffer checks
 PTY_DRAIN_ROUNDS = 50         # max iterations to drain PTY on exit
 PTY_DRAIN_INTERVAL = 0.01    # seconds per drain round
 PTY_READ_SIZE = 65536         # bytes per read
+PTY_WRITE_TIMEOUT = 5.0       # less than the browser's 10 s input timeout
 OUTPUT_BUF_MAX = 1048576      # 1 MB — truncate if exceeded
 OUTPUT_BUF_KEEP = 524288      # keep last 512 KB on truncation
 # Replay window for cursor readers (lossless reconnect). Every byte the
@@ -1292,6 +1297,25 @@ def _forgive_scan_for_ip(ip):
         _scan_pattern.pop(ip, None)
 
 
+def _trim_finished_sessions():
+    """Keep at most one full set of completed sessions for replay.
+    Called under sessions_lock, only after the reader released its
+    resources. Requests already reading a tail keep their reference."""
+    limit = max(1, MAX_SESSIONS + MAX_BG_SESSIONS)
+    if len(sessions) <= limit:
+        return
+    finished = sorted((s._finished_at, sid) for sid, s in sessions.items()
+                      if getattr(s, "_finished_at", None) is not None)
+    for _, sid in finished[:-limit]:
+        sessions.pop(sid)
+
+
+def _occupies_session_slot(session):
+    # A placeholder counts too. A write error can clear alive before
+    # the PTY reader has drained and reaped the child.
+    return getattr(session, "_finished_at", None) is None
+
+
 def _per_ip_session_count(ip):
     """Count active sessions opened from `ip`. Caller MUST hold sessions_lock.
 
@@ -1306,7 +1330,7 @@ def _per_ip_session_count(ip):
     if not ip:
         return 0
     return sum(1 for s in sessions.values()
-               if getattr(s, "client_ip", None) == ip)
+               if getattr(s, "client_ip", None) == ip and _occupies_session_slot(s))
 
 
 class _SessionPlaceholder(object):
@@ -1859,6 +1883,16 @@ def _load_creds():
     return _creds_cache
 
 
+def _write_file_all(fd, payload):
+    """Write all bytes to a blocking file or fail before publishing it."""
+    remaining = memoryview(payload)
+    while remaining:
+        n = os.write(fd, remaining)
+        if n <= 0:
+            raise OSError("file write made no progress")
+        remaining = remaining[n:]
+
+
 def _save_creds_atomic(data):
     """Persist `data` to websh.creds.json via tmp + fsync + rename.
 
@@ -1893,12 +1927,7 @@ def _save_creds_atomic(data):
                 # A successful write can be short. Never rename a prefix
                 # of the JSON over the only copy of every user's vault.
                 payload = json.dumps(data, separators=(",", ":")).encode()
-                remaining = memoryview(payload)
-                while remaining:
-                    n = os.write(fd, remaining)
-                    if n <= 0:
-                        raise OSError(errno.EIO, "vault write made no progress")
-                    remaining = remaining[n:]
+                _write_file_all(fd, payload)
                 if os.fstat(fd).st_size != len(payload):
                     raise OSError(errno.EIO, "incomplete vault file")
                 os.fsync(fd)
@@ -2318,6 +2347,8 @@ class SSHSession(object):
     # methods early-return via `if self.master_fd < 0: return` instead of
     # swallowing OSError/ValueError from a stale fd via broad try/except.
     master_fd = -1
+    _write_lock = Lock()  # fallback for a session created without __init__
+    _nonblocking = False
     # Input latency (see "Input latency" above): the samples since the
     # last input_lat line, and when the oldest input not yet followed by
     # PTY output was written (0.0: none waiting).
@@ -2334,11 +2365,12 @@ class SSHSession(object):
         # Not used for any auth or routing decision.
         self.client_ip = client_ip
         self.master_fd = -1
+        self._write_lock = Lock()
         self.pid = None
-        self.output_buf = b""
+        self.output_buf = bytearray()
         # Replay log: the retained tail of ALL output (never drained by
         # reads) and the absolute offset one past its last byte.
-        self._replay = b""
+        self._replay = bytearray()
         self._replay_end = 0
         self.buf_lock = Lock()
         # Session recording (asciicast v2); None when disabled.
@@ -2361,6 +2393,10 @@ class SSHSession(object):
         self._waiters = set()
         self._waiters_lock = Lock()
         self.alive = True
+        # A failed write can stop the PTY loop, and an auth rejection
+        # can be detected before its text reaches the buffer. Neither
+        # means the reader has published its last byte yet.
+        self._finished_at = None
         self.last_activity = time.time()
         # At most one /api/stream consumer per session. SSHSession.read()
         # is destructive: a second concurrent stream would race for bytes
@@ -2426,36 +2462,40 @@ class SSHSession(object):
             tempfile.gettempdir(),
             "websh-mux-{}.sock".format(self.id.replace("-", "")[:16]))
 
-        if key:
-            self._key_file = self._write_key(key)
-
         try:
+            if key:
+                self._key_file = self._write_key(key)
             self._spawn(host, port, username, cols, rows)
+            self._reader = Thread(target=self._run_reader, daemon=True)
+            self._reader.start()
         except BaseException:
             # Half-built session: the caller never gets a handle to close,
             # so release what is already on disk - the 0600 key file and
             # the recording opened before the fork - here. If the fork
-            # itself failed there is no child to reap; if it succeeded and
-            # a later step raised, close() reaps it as usual.
+            # itself failed there is no child to reap. If the reader
+            # failed to start, close() also reaps the spawned child.
             if self.pid is None:
                 self._child_reaped = True
             self.close()
             raise
-
-        self._reader = Thread(target=self._read_loop, daemon=True)
-        self._reader.start()
-
 
     @staticmethod
     def _write_key(key_data):
         """Write SSH private key to a secure temp file. Returns path."""
         fd, path = tempfile.mkstemp(prefix="websh_key_", suffix=".pem")
         try:
-            text = key_data.strip() + "\n"
-            os.write(fd, text.encode("utf-8"))
-        finally:
-            os.close(fd)
-        os.chmod(path, 0o600)
+            try:
+                _write_file_all(fd, (key_data.strip() + "\n").encode("utf-8"))
+            finally:
+                os.close(fd)
+            os.chmod(path, 0o600)
+        except BaseException:
+            # The caller only owns the path after a successful return.
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+            raise
         return path
 
     def _build_ssh_cmd(self, host, port, username):
@@ -2577,8 +2617,10 @@ class SSHSession(object):
             # In the child those handlers may delete files, release locks,
             # or write garbage to the user's terminal (stdio is the PTY
             # slave). os._exit skips all that and exits immediately.
-            os.execvpe("ssh", ssh_cmd, env)
-            os._exit(127)
+            try:
+                os.execvpe("ssh", ssh_cmd, env)
+            finally:
+                os._exit(127)
 
         self.pid = pid
         self.master_fd = fd
@@ -2691,6 +2733,18 @@ class SSHSession(object):
             except Exception:
                 pass
 
+    def _run_reader(self):
+        """Publish EOF only after draining the PTY and releasing resources."""
+        try:
+            self._read_loop()
+        finally:
+            self.close()
+            with sessions_lock:
+                self._finished_at = time.monotonic()
+                if sessions.get(self.id) is self:
+                    _trim_finished_sessions()
+            self._signal()
+
     def _read_loop(self):
         """Background thread: reads PTY output into buffer."""
         # Entry-guard: pty.fork() may have failed in __init__ (or a test
@@ -2703,24 +2757,28 @@ class SSHSession(object):
             while self.alive:
                 # The timeout only bounds how fast we notice alive=False
                 # when the fd was NOT closed (close() resets master_fd to
-                # -1 first, so the next select raises ValueError and we
-                # break instantly; data / child-exit EOF-EIO wake select
+                # -1 first, so the next poll raises ValueError and we
+                # break instantly; data / child-exit EOF-EIO wake poll
                 # immediately). 0.25s cuts idle wakeups 5x vs the old
                 # 0.05s — 50 idle sessions burn 200 wakeups/s instead of
                 # 1000 — at the cost of ≤250ms extra on the rare
                 # alive-flag-only exits (e.g. write() hitting OSError).
                 # Output latency is unaffected.
                 try:
-                    r, _, _ = select.select([self.master_fd], [], [], 0.25)
+                    readable = _wait_fd(self.master_fd, 0.25)
                 except (ValueError, OSError):
                     break
 
-                if r:
+                if readable:
                     # Linux PTYs surface EOF as OSError(EIO) rather than an
                     # empty read — this is the canonical pexpect/ptyprocess
                     # pattern, NOT a paranoid catch. Don't tighten further.
                     try:
                         data = os.read(self.master_fd, PTY_READ_SIZE)
+                    except BlockingIOError:
+                        # The writer makes the master nonblocking. A
+                        # spurious wake must not be mistaken for EOF.
+                        continue
                     except OSError:
                         break
                     if not data:
@@ -2744,19 +2802,7 @@ class SSHSession(object):
                                 > PASSWORD_ARM_MAX_SECONDS):
                             self._disarm_password("no prompt within the auth window")
                         elif _is_login_prompt(text) and not self._more_output_soon():
-                            try:
-                                os.write(self.master_fd,
-                                         (self._password + "\n").encode())
-                            except OSError:
-                                break
-                            _log("INFO", "session {} auto-typed password{}".format(
-                                _audit_id(self.id),
-                                " [bg]" if self.is_background else ""))
-                            self._password_sent = True
-                            self._password = None
-                            self._pw_buf = b""
-                            self._auth_watch_until = (
-                                time.time() + AUTH_FAIL_WINDOW_SECONDS)
+                            self._send_password()
 
                     # After we sent the password, watch for ssh's
                     # "Permission denied" so we don't loop on bad creds.
@@ -2817,13 +2863,11 @@ class SSHSession(object):
                     break
         finally:
             # Drain remaining PTY data (exit escape sequences, etc.)
-            # Narrow catch: select/os.read on a torn-down fd raises OSError
+            # Narrow catch: poll/os.read on a torn-down fd raises OSError
             # or ValueError; anything else is a real bug we shouldn't hide.
             try:
                 for _ in range(PTY_DRAIN_ROUNDS):
-                    r, _, _ = select.select(
-                        [self.master_fd], [], [], PTY_DRAIN_INTERVAL)
-                    if r:
+                    if _wait_fd(self.master_fd, PTY_DRAIN_INTERVAL):
                         leftover = os.read(self.master_fd, PTY_READ_SIZE)
                         if leftover:
                             self._record("o", leftover)
@@ -2875,8 +2919,8 @@ class SSHSession(object):
             # Append terminal reset so the frontend restores normal screen
             with self.buf_lock:
                 self._append_output_locked(TERM_RESET)
+                self.alive = False
 
-            self.alive = False
             # Wake any consumer parked in wait_for_data so it observes
             # alive=False without waiting up to KEEPALIVE_INTERVAL.
             self._signal()
@@ -2947,7 +2991,9 @@ class SSHSession(object):
     def _append_output_locked(self, data):
         """Append PTY output to both the legacy drain buffer and the replay
         log. Caller holds buf_lock. Both are bounded; the replay log trims
-        with 50% slack so it isn't re-sliced on every chunk."""
+        with 50% slack so it isn't re-sliced on every chunk. Mutable
+        buffers grow in place. Readers take immutable snapshots while
+        holding this same lock, never exposing a view to an HTTP worker."""
         self.output_buf += data
         if len(self.output_buf) > OUTPUT_BUF_MAX:
             self.output_buf = self.output_buf[-OUTPUT_BUF_KEEP:]
@@ -2957,6 +3003,14 @@ class SSHSession(object):
         self._replay_end += len(data)
         if len(self._replay) > OUTPUT_REPLAY_BYTES + OUTPUT_REPLAY_BYTES // 2:
             self._replay = self._replay[-OUTPUT_REPLAY_BYTES:]
+
+    def available_since(self, cursor):
+        """Bytes retained for a cursor, without copying or consuming any."""
+        with self.buf_lock:
+            behind = self._replay_end - cursor
+            retained = len(self._replay)
+            # A cursor ahead of the session restarts at the oldest byte.
+            return retained if behind < 0 else min(behind, retained)
 
     def read_since(self, cursor, max_bytes=None):
         """Cursor read for lossless reconnect: the output from absolute
@@ -2982,12 +3036,12 @@ class SSHSession(object):
                 cursor = start
             lost = max(0, start - cursor)
             offset = max(cursor, start) - start
-            if max_bytes is None:
-                data = self._replay[offset:]
-            else:
-                data = self._replay[offset:offset + max_bytes]
+            stop = None if max_bytes is None else offset + max_bytes
+            with memoryview(self._replay)[offset:stop] as chunk:
+                data = chunk.tobytes()
+            if max_bytes is not None:
                 end = max(cursor, start) + len(data)
-            self.output_buf = b""
+            self.output_buf = bytearray()
         if data:
             self.last_activity = time.time()
         return data, end, lost, reset
@@ -2995,8 +3049,8 @@ class SSHSession(object):
     def read(self):
         """Return and clear buffered output."""
         with self.buf_lock:
-            data = self.output_buf
-            self.output_buf = b""
+            data = bytes(self.output_buf)
+            self.output_buf = bytearray()
         # Only count non-empty reads as activity. Long-poll calls read()
         # in a tight loop, so bumping on every call would freshen
         # last_activity ~100×/s and defeat the server-side idle timeout.
@@ -3183,7 +3237,7 @@ class SSHSession(object):
         if not data:
             return
         with self.buf_lock:
-            self.output_buf = data + self.output_buf
+            self.output_buf = bytearray(data) + self.output_buf
             if len(self.output_buf) > OUTPUT_BUF_MAX:
                 self.output_buf = self.output_buf[-OUTPUT_BUF_KEEP:]
         # Wake any consumer parked in wait_for_data so unread bytes get
@@ -3201,11 +3255,9 @@ class SSHSession(object):
         line is on screen: a real prompt is followed by silence, a banner
         by more banner. Nothing is read here - the loop picks it up."""
         try:
-            r, _, _ = select.select([self.master_fd], [], [],
-                                    PASSWORD_PROMPT_QUIET_SECONDS)
+            return _wait_fd(self.master_fd, PASSWORD_PROMPT_QUIET_SECONDS)
         except (ValueError, OSError):
             return True
-        return bool(r)
 
     def _disarm_password(self, why):
         """Forget the stored password without ever typing it. See
@@ -3217,10 +3269,74 @@ class SSHSession(object):
         _log("INFO", "session {} password auto-type disarmed: {}".format(
             _audit_id(self.id), why))
 
-    def write(self, data):
-        """Send input to SSH process."""
-        if not self.alive:
+    def _send_password(self):
+        # A keystroke can disarm the password while _more_output_soon
+        # waits. Check again under the same lock as the keystroke.
+        with self._write_lock:
+            if not self._password or self._password_sent or not self.alive:
+                return
+            if time.time() - self._pw_armed_at > PASSWORD_ARM_MAX_SECONDS:
+                self._disarm_password("no prompt within the auth window")
+                return
+            if not self._write_pty_locked((self._password + "\n").encode(),
+                                          time.monotonic() + PTY_WRITE_TIMEOUT):
+                self._password = None
+                return
+            _log("INFO", "session {} auto-typed password{}".format(
+                _audit_id(self.id), " [bg]" if self.is_background else ""))
+            self._password_sent = True
+            self._password = None
+            self._pw_buf = b""
+            self._auth_watch_until = time.time() + AUTH_FAIL_WINDOW_SECONDS
+
+    def _write_pty_locked(self, data, deadline):
+        """One ordered, bounded PTY write. A positive short write commits
+        that many bytes. Never rewind, even on a later error."""
+        try:
+            fd = self.master_fd
+            if fd < 0:
+                raise OSError("closed PTY")
+            # A blocking write of a large paste can sleep indefinitely
+            # after POLLOUT. Use nonblocking writes, polling only if the
+            # buffer fills. Short waits let a concurrent close stop us.
+            if data and not self._nonblocking:
+                os.set_blocking(fd, False)
+                self._nonblocking = True
+            remaining = memoryview(data)
+            while remaining:
+                wait = deadline - time.monotonic()
+                if wait <= 0 or not self.alive:
+                    raise TimeoutError("PTY write interrupted")
+                try:
+                    n = os.write(fd, remaining)
+                except BlockingIOError:
+                    _wait_fd(fd, min(wait, 0.25), write=True)
+                    continue
+                except InterruptedError:
+                    continue
+                if n <= 0:
+                    raise OSError("PTY write made no progress")
+                remaining = remaining[n:]
+            return True
+        except OSError:
+            # Keep draining output but never append a later batch to
+            # an unknown command prefix, including from cached clients.
+            self.alive = False
             return False
+
+    def write(self, data):
+        """Send a complete input batch to SSH before acknowledging it."""
+        deadline = time.monotonic() + PTY_WRITE_TIMEOUT
+        if not self._write_lock.acquire(timeout=PTY_WRITE_TIMEOUT):
+            return False
+        try:
+            if not self.alive or time.monotonic() >= deadline:
+                return False
+            return self._write_input_locked(data, deadline)
+        finally:
+            self._write_lock.release()
+
+    def _write_input_locked(self, data, deadline):
         # A real keystroke means the user is at a shell (or answering the
         # prompt themselves): whatever ssh prints from now on is not its
         # own login prompt, so the auto-typer must not fire on it.
@@ -3232,20 +3348,11 @@ class SSHSession(object):
         # rejecting the password we typed.
         if getattr(self, "_auth_watch_until", 0) and data.strip(b"\r\n\t "):
             self._auth_watch_until = 0
-        if self.master_fd < 0:
-            # No PTY ever attached (or already closed) — treat as dead.
-            self.alive = False
-            return False
         self.last_activity = time.time()
         # Input recording (keystrokes — which include passwords typed at
         # prompts inside the session) is hard-disabled; see WEBSH_RECORD_INPUT.
         # The 'i' event is never written — recording is output-only.
-        try:
-            os.write(self.master_fd, data)
-            return True
-        except OSError:
-            self.alive = False
-            return False
+        return self._write_pty_locked(data, deadline)
 
     def _lat_window(self):
         w = self._lat
@@ -3357,17 +3464,10 @@ class SSHSession(object):
         if not self.alive or self.master_fd < 0:
             return
         target = target_name.encode()
-        try:
-            os.write(self.master_fd, b"\x02:kill-session -t " + target + b"\r")
+        if self.write(b"\x02:kill-session -t " + target + b"\r"):
             time.sleep(0.4)
-            if self.alive:
-                os.write(self.master_fd,
-                         b"\x03tmux kill-session -t " + target + b"\r")
+            if self.write(b"\x03tmux kill-session -t " + target + b"\r"):
                 time.sleep(0.4)
-        except OSError:
-            # The fd may close between alive=True and our write (PTY
-            # died, peer FIN, etc.) — best-effort, fall through.
-            pass
 
     # ── ControlMaster side-channel plumbing ─────────────────────────
     #
@@ -3642,9 +3742,9 @@ class SSHSession(object):
         chunk = b""
         deadline = time.time() + max(60, timeout)
         in_fd = proc.stdin.fileno()
-        # Non-blocking so a write never sleeps past the select() below:
+        # Non-blocking so a write never sleeps past the poll() below:
         # a blocking pipe write of a 256 KB chunk only returns once ALL
-        # of it fits, whatever select() said about the first 4 KB.
+        # of it fits, whatever poll() said about the first 4 KB.
         os.set_blocking(in_fd, False)
         try:
             while remaining > 0:
@@ -3653,7 +3753,7 @@ class SSHSession(object):
                 chunk = body_stream.read(min(BUF, remaining))
                 if not chunk:
                     break
-                # Raw writes gated by select(): the buffered
+                # Raw writes gated by poll(): the buffered
                 # proc.stdin.write() blocked without bound once the remote
                 # stopped reading, so the deadline above (checked only at
                 # the top of the loop) never fired.
@@ -4183,44 +4283,46 @@ class SSHSession(object):
     def close(self):
         self.alive = False
         self._rec_close()
-        # Wake any consumer parked in wait_for_data so it observes
-        # alive=False and exits via the normal
-        # `if not session.alive: break` path. Setting an Event whose
-        # listener has already exited is a harmless no-op.
+        # Wake any parked waiters. The reader publishes completion
+        # separately once every remaining PTY byte is available.
         self._signal()
-        if self.master_fd >= 0:
+        # Never close a descriptor still in use by a writer. Setting
+        # alive=False above also wakes a blocked writer at its next poll.
+        with self._write_lock:
             fd = self.master_fd
             # Reset the sentinel BEFORE the syscall so any concurrent
             # method that reads master_fd under the gap (close racing
             # with read/write) early-returns instead of touching a fd
             # number that's about to be reused by the kernel.
             self.master_fd = -1
+            # Explicit disconnect and reader teardown may race. Only
+            # the thread that takes the names may unlink them.
+            key, self._key_file = self._key_file, None
+            control, self._control_path = self._control_path, None
+            self._password = None
+        if fd >= 0:
             try:
                 os.close(fd)
             except OSError:
-                # Double-close is possible under disconnect/cleanup
-                # races; the fd is gone either way.
                 pass
         # SIGTERM, wait briefly, SIGKILL if still alive, then reap — shared
         # with _read_loop's finally via _reap_child so only one thread ever
         # issues the kill sequence (avoids a SIGKILL landing on a recycled
         # pid if both ran concurrently).
         self._reap_child()
-        if self._key_file:
+        if key:
             try:
-                os.unlink(self._key_file)
+                os.unlink(key)
             except Exception:
                 pass
-            self._key_file = None
-        if self._control_path:
+        if control:
             # The master ssh owns the socket and cleans it up on exit,
             # but if it died ungracefully (SIGKILL) the stale node
             # remains. Unlink defensively.
             try:
-                os.unlink(self._control_path)
+                os.unlink(control)
             except OSError:
                 pass
-            self._control_path = None
         # No pipe fds to clean up — the cross-thread wake signal is a
         # threading.Event, which has no fd, no kernel resource, and no
         # teardown ordering hazard. The previous implementation needed
@@ -4228,6 +4330,9 @@ class SSHSession(object):
         # Event removed both the race and the cleanup.
 
     def is_expired(self):
+        finished = getattr(self, "_finished_at", None)
+        if finished is not None:
+            return time.monotonic() - finished > SESSION_TIMEOUT
         return time.time() - self.last_activity > SESSION_TIMEOUT
 
 
@@ -5737,7 +5842,8 @@ class Handler(BaseHTTPRequestHandler):
                                429)
                     return
             if is_bg:
-                count = sum(1 for s in sessions.values() if s.is_background)
+                count = sum(1 for s in sessions.values()
+                            if s.is_background and _occupies_session_slot(s))
                 if count >= MAX_BG_SESSIONS:
                     _access_log_emit("connect", ip,
                                      result="session_cap_global",
@@ -5748,7 +5854,7 @@ class Handler(BaseHTTPRequestHandler):
                     return
             else:
                 count = sum(1 for s in sessions.values()
-                            if not s.is_background)
+                            if not s.is_background and _occupies_session_slot(s))
                 if count >= MAX_SESSIONS:
                     _access_log_emit("connect", ip,
                                      result="session_cap_global",
@@ -5788,6 +5894,9 @@ class Handler(BaseHTTPRequestHandler):
                 # already counted under the gate lock, so this never
                 # bumps any cap.
                 sessions[sid] = session
+                # The child may have exited before the placeholder swap.
+                if not _occupies_session_slot(session):
+                    _trim_finished_sessions()
 
             time.sleep(CONNECT_SETTLE_TIME)
             _log("INFO", "new session {} for {}@{}:{}{}".format(
@@ -5879,6 +5988,10 @@ class Handler(BaseHTTPRequestHandler):
                 # detector forgives on (see _forgive_scan_for_ip).
                 _forgive_scan_for_ip(self._client_ip())
             reply = {"ok": ok, "alive": session.alive}
+            if not ok:
+                # Not a before-write refusal. Some bytes may already
+                # have reached the shell, so clients must not retry.
+                reply["code"] = "input_incomplete"
             # Where the session's output stands. A client whose output
             # channel died quietly (Wi-Fi switched, laptop slept: no FIN,
             # no error) sees its own cursor fall behind this and restarts
@@ -5889,6 +6002,22 @@ class Handler(BaseHTTPRequestHandler):
             self._json(reply)
         except Exception as e:
             self._json({"error": "input error: " + str(e)}, 500)
+
+    @staticmethod
+    def _output_state(session, cursor):
+        """Only the reader of the last retained byte may see a terminal
+        flag. Check completion FIRST. Once published, the replay end and
+        auth result are final, even if the PTY finished just after this
+        request read a shorter prefix (or nothing at all)."""
+        done = getattr(session, "_finished_at", None if session.alive else 0) is not None
+        auth_failed = session.auth_failed
+        if cursor is None:
+            pending = bool(getattr(session, "output_buf", None))
+        else:
+            pending = cursor < getattr(session, "_replay_end", cursor)
+        if not done or pending:
+            return True, False
+        return False, auth_failed
 
     def _output(self):
         params = urllib.parse.parse_qs(
@@ -5932,15 +6061,19 @@ class Handler(BaseHTTPRequestHandler):
                     extra = {"cursor": nxt}
                     if lost or reset:
                         extra.update({"lost": lost, "reset": reset})
-                if data or len(extra) > 1:
+                alive, auth_failed = self._output_state(session, extra.get("cursor"))
+                if _shutting_down:
+                    continue    # answered as 503 at the loop top
+                remaining = deadline - time.time()
+                if data or len(extra) > 1 or not alive or remaining <= 0:
                     # If the client hung up between read() and write(), we
                     # would still lose these bytes — push them back on
                     # failure so the next /api/output picks them up
                     # (legacy readers; a cursor reader asks again).
                     body = {
                         "data": base64.b64encode(data).decode("ascii"),
-                        "alive": session.alive,
-                        "auth_failed": session.auth_failed,
+                        "alive": alive,
+                        "auth_failed": auth_failed,
                     }
                     body.update(extra)
                     try:
@@ -5950,17 +6083,6 @@ class Handler(BaseHTTPRequestHandler):
                             session.unread(data)
                         raise
                     return
-                if not session.alive:
-                    if _shutting_down:
-                        continue    # answered as 503 at the loop top
-                    body = {"data": "", "alive": False,
-                            "auth_failed": session.auth_failed}
-                    body.update(extra)
-                    self._json(body)
-                    return
-                remaining = deadline - time.time()
-                if remaining <= 0:
-                    break
                 session.wait_for_data(self.connection, remaining,
                                       selector=sel)
         finally:
@@ -5969,11 +6091,32 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 pass
 
-        body = {"data": "", "alive": session.alive,
-                "auth_failed": session.auth_failed}
-        if cursor is not None:
-            body["cursor"] = cursor
-        self._json(body)
+    @staticmethod
+    def _output_shares(entries, selected):
+        """Split the raw byte budget equally among backlogged readers.
+
+        Satisfy the smallest requests first, so quiet panes leave their
+        share for busy ones. Estimate from offsets only. A PTY may append
+        or trim during allocation, so the one read_since per entry below
+        is authoritative for the bytes, cursor and any replay gap. Two
+        consecutive reads could have a gap between them.
+        """
+        budget = 1024 * 1024
+        if len(entries) == 1:
+            return [budget]
+        shares = [0] * len(entries)
+        requests = []
+        for i, (session, _, _) in enumerate(selected):
+            if session is None:
+                continue
+            need = session.available_since(entries[i]["since"])
+            if need:
+                requests.append((need, i))
+        requests.sort()
+        for pos, (need, i) in enumerate(requests):
+            shares[i] = min(need, budget // (len(requests) - pos))
+            budget -= shares[i]
+        return shares
 
     def _output_many(self):
         """One cursor long-poll shared by every pane without an SSE slot.
@@ -6058,32 +6201,33 @@ class Handler(BaseHTTPRequestHandler):
                     pass
                 outputs = []
                 ready = False
-                for entry, (session, status, error) in zip(entries, selected):
+                shares = self._output_shares(entries, selected)
+                for entry, (session, status, error), share in zip(entries, selected, shares):
                     if session is None:
                         outputs.append({"status": status, "payload": error})
                         ready = True
                         continue
-                    # At most 1 MiB of raw output across the batch,
-                    # instead of N full replay windows in one JSON body.
-                    # All panes get a share on every reply; their next
-                    # cursor resumes anything left in the replay log.
                     data, cursor, lost, reset = session.read_since(
-                        entry["since"], max_bytes=max(1, 1048576 // len(entries)))
+                        entry["since"], max_bytes=share)
                     # A stopped child may still have more than its
                     # share buffered. Terminal flags end the client's
                     # loop, so defer them until its cursor drains the
                     # final retained bytes (including auth-failure text).
-                    alive, auth_failed = session.alive, session.auth_failed
-                    pending = cursor < session._replay_end
+                    alive, auth_failed = self._output_state(session, cursor)
                     payload = {"data": base64.b64encode(data).decode("ascii"),
-                               "cursor": cursor, "alive": alive or pending,
-                               "auth_failed": auth_failed and not pending}
+                               "cursor": cursor, "alive": alive,
+                               "auth_failed": auth_failed}
                     if lost or reset:
                         payload.update({"lost": lost, "reset": reset})
                     outputs.append({"status": 200, "payload": payload})
+                    # Completion may have raced an empty read. Reply
+                    # immediately in that case as well, so the client
+                    # asks for the final bytes at its unchanged cursor.
                     ready = ready or bool(data) or bool(lost) or reset or \
                         not session.alive or session.auth_failed
                 remaining = deadline - time.monotonic()
+                if _shutting_down:
+                    continue
                 if ready or remaining <= 0:
                     self._json({"outputs": outputs})
                     return
@@ -6241,16 +6385,16 @@ class Handler(BaseHTTPRequestHandler):
             # healthy channel delivers it instantly even on a session
             # that has nothing to print yet (idle reconnect, quiet tmux
             # pane, long-running command with no output).
-            primer = {
-                "data": "",
-                "alive": session.alive,
-                "auth_failed": session.auth_failed,
-            }
-            if cursor is not None:
-                primer["cursor"] = cursor
-            self.wfile.write(
-                ("event: data\ndata: " + json.dumps(primer) + "\n\n")
-                .encode("utf-8"))
+            # On an ended session the first event is the actual tail
+            # (or end). A terminal primer would make cached clients
+            # close before the tail, a fake live one could trigger Save.
+            if session.alive and not session.auth_failed and not _shutting_down:
+                primer = {"data": "", "alive": True, "auth_failed": False}
+                if cursor is not None:
+                    primer["cursor"] = cursor
+                self.wfile.write(
+                    ("event: data\ndata: " + json.dumps(primer) + "\n\n")
+                    .encode("utf-8"))
             self.wfile.flush()
             # Connecting to /api/stream is itself proof of user interest in
             # the session. Without this bump, a quiet pane (idle vim, idle
@@ -6302,11 +6446,15 @@ class Handler(BaseHTTPRequestHandler):
                         extra = {"lost": lost, "reset": reset}
                     if not data and not extra:
                         nxt = cursor
+                alive, auth_failed = self._output_state(
+                    session, nxt if cursor is not None else None)
+                if _shutting_down:
+                    return
                 if data or extra:
                     body = {
                         "data": base64.b64encode(data).decode("ascii"),
-                        "alive": session.alive,
-                        "auth_failed": session.auth_failed,
+                        "alive": alive,
+                        "auth_failed": auth_failed,
                     }
                     head = "event: data\n"
                     if cursor is not None:
@@ -6325,7 +6473,7 @@ class Handler(BaseHTTPRequestHandler):
                     # Loop back to drain any further bytes the PTY
                     # produced while we were writing.
                     continue
-                if not session.alive:
+                if not alive:
                     break
                 # No data and session still alive: send keepalive if
                 # we've been silent for too long, then park on the
@@ -6899,7 +7047,7 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         # Read the protocol header ("OK\t<size>\n" or "ERR\t<msg>\n").
-        # Byte-at-a-time on the raw fd, each byte gated by select():
+        # Byte-at-a-time on the raw fd, each byte gated by poll():
         # Popen's file object would block without bound on a remote
         # that connected but never answers.
         header_line = b""

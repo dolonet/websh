@@ -101,6 +101,21 @@ class TestOutputMany(LiveServerCase):
         self.assertNotIn("data", rows[1])
         self.assertNotIn("cursor", rows[1])
 
+    def test_one_busy_pane_borrows_the_budget_of_31_quiet_neighbors(self):
+        data = bytes(range(256)) * 2048     # 512 KiB, one full replay window
+        quiet = [self.session() for _ in range(31)]
+        busy = self.session(data)
+        for i in (0, 15, 31):
+            with self.subTest(position=i):
+                order = quiet[:i] + [busy] + quiet[i:]
+                rows = self.rows(self.many([self.entry(s) for s in order]))
+                self.assertEqual(len(rows), len(order))
+                row = rows.pop(i)
+                self.assertEqual(row["cursor"], len(data))
+                self.assertFalse(row.get("lost"))
+                self.assertEqual(self.text(row), data)
+                self.assertTrue(all(r["cursor"] == 0 and not self.text(r) for r in rows))
+
     def test_busy_panes_share_a_bounded_reply_and_replay_every_byte(self):
         expected = [bytes([65 + i]) * (512 * 1024) for i in range(3)]
         panes = [self.session(data) for data in expected]

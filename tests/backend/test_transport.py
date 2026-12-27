@@ -2979,6 +2979,74 @@ class TestLosslessReconnectHTTP(LiveServerCase):
                                   headers={"Last-Event-ID": "2"}, n_data=2)
         self.assertEqual(self._text(ev), b"c")
 
+    def test_final_append_after_read_does_not_end_the_long_poll_early(self):
+        sid = str(uuid.uuid4())
+        for cursor in (True, False):
+            with self.subTest(cursor=cursor), unittest.mock.patch.dict(server.sessions):
+                s = server.sessions[sid] = self._session()
+                self._put(s, b"first")
+                url = "/api/output?session_id=" + sid
+                read = s.read_since if cursor else s.read
+
+                def finish(*args, session=s, reader=read):
+                    data = reader(*args)
+                    self._put(session, b"last")
+                    session.auth_failed = True
+                    session.alive = False
+                    return data
+
+                with unittest.mock.patch.object(s, "read_since" if cursor else "read", finish):
+                    first, code = self._get(url + ("&since=0" if cursor else ""))
+                self.assertEqual(code, 200)
+                self.assertEqual(base64.b64decode(first["data"]), b"first")
+                self.assertTrue(first["alive"])
+                self.assertFalse(first["auth_failed"])
+                last, code = self._get(url + ("&since=%d" % first["cursor"] if cursor else ""))
+                self.assertEqual(code, 200)
+                self.assertEqual(base64.b64decode(last["data"]), b"last")
+                self.assertFalse(last["alive"])
+                self.assertTrue(last["auth_failed"])
+                if cursor:
+                    self.assertEqual(last["cursor"], 9)
+
+    def test_finished_session_releases_its_slot_and_key_but_keeps_its_tail(self):
+        def completed(session, *args):
+            session.master_fd, w = os.pipe()
+            session._child_reaped = True
+            session._control_path = None
+            try:
+                os.write(w, b"last line")
+            finally:
+                os.close(w)
+
+        with unittest.mock.patch.dict(server.sessions, clear=True), \
+                unittest.mock.patch.object(server, "_rate_limits", {}), \
+                unittest.mock.patch.object(server, "MAX_SESSIONS", 1), \
+                unittest.mock.patch.object(server, "MAX_SESSIONS_PER_IP", 1), \
+                unittest.mock.patch.object(server, "CONNECT_SETTLE_TIME", 0), \
+                unittest.mock.patch.object(server.SSHSession, "_spawn", completed), \
+                unittest.mock.patch.object(tempfile, "tempdir", self.tmpdir):
+            try:
+                request = {"host": "192.0.2.1", "username": "u", "key": "fixture"}
+                first, status = self._post("/api/connect", request)
+                self.assertEqual(status, 200)
+                sid = first["session_id"]
+                session = server.sessions[sid]
+                session._reader.join(2)
+                self.assertFalse(session._reader.is_alive())
+                second, status = self._post("/api/connect", request)
+                self.assertEqual(status, 200, second)
+                server.sessions[second["session_id"]]._reader.join(2)
+                self.assertEqual(session.master_fd, -1)
+                self.assertFalse(any(f.startswith("websh_key_") for f in os.listdir(self.tmpdir)))
+                reply, status = self._get("/api/output?session_id=%s&since=0" % sid)
+                self.assertEqual(status, 200)
+                self.assertEqual(base64.b64decode(reply["data"]), b"last line" + server.TERM_RESET)
+                self.assertFalse(reply["alive"])
+            finally:
+                for s in list(server.sessions.values()):
+                    s.close()
+
     def test_long_poll_cursor(self):
         sid = str(uuid.uuid4())
         s = self._session()
@@ -3157,6 +3225,27 @@ class TestStreamEdges(unittest.TestCase):
         self.assertEqual(text.count("event: ping\ndata: {}\n\n"), 1, repr(text))
         self.assertLess(text.index(": keepalive"), text.index("event: end"))
 
+    def test_reconnect_after_exit_never_sends_a_primer_before_the_tail(self):
+        # A terminal primer makes the page close the stream before the
+        # actual bytes. A live one could trigger Save after failed auth.
+        tail = b"final line\r\n"
+        for failed in (False, True):
+            with self.subTest(auth_failed=failed):
+                session = _DeliverySession(reads=[tail])
+                session.alive = False
+                session.auth_failed = failed
+                h = _delivery_handler(session, "/api/stream?session_id=x&since=5")
+                h._stream_session(session, cursor=5)
+                lines = h.wfile.text().splitlines()
+                events = [line for line in lines if line.startswith("event: ")]
+                frames = [json.loads(line[6:]) for line in lines if line.startswith("data: ")]
+                self.assertEqual(base64.b64decode(frames[0]["data"]), tail)
+                self.assertEqual(frames[0]["cursor"], 5 + len(tail))
+                self.assertEqual(events, ["event: data", "event: end"])
+                self.assertEqual(len(frames), 2)
+                self.assertFalse(frames[-1]["alive"])
+                self.assertEqual(frames[-1]["auth_failed"], failed)
+
     def test_final_output_is_sent_before_end(self):
         def die(s):
             s._reads.append(b"logout\r\n")
@@ -3251,15 +3340,46 @@ class TestInputReplyCarriesCursor(unittest.TestCase):
     """/api/input says where the session's output stands, so a client
     whose output channel died quietly can notice it is behind."""
 
-    def _reply(self, sess):
+    def _reply(self, sess, data=""):
         h = server.Handler.__new__(server.Handler)
         h.replies = []
         h._json = lambda obj, status=200: h.replies.append((status, obj))
-        h._json_body = lambda: {"session_id": "x", "data": ""}
+        h._json_body = lambda: {"session_id": "x", "data": data}
         h._require_session = lambda sid: sess
         h._client_ip = lambda: "203.0.113.5"
         h._input()
         return h.replies[0]
+
+    def test_short_write_completes_only_the_remaining_utf8_bytes(self):
+        data = "aЖb\r"
+        real_write = os.write
+        for fail in (False, True):
+            with self.subTest(fail=fail):
+                r, w = os.pipe()
+                self.addCleanup(os.close, r)
+                self.addCleanup(os.close, w)
+                s = server.SSHSession.__new__(server.SSHSession)
+                s.master_fd, s.alive, s.auth_failed = w, True, False
+                written = bytearray()
+
+                def write(fd, chunk, target=w, buf=written, stop=fail):
+                    self.assertEqual(fd, target)
+                    if stop and buf:
+                        raise OSError("PTY stopped after a prefix")
+                    n = real_write(fd, chunk[:2])
+                    buf.extend(chunk[:n])
+                    return n
+
+                with unittest.mock.patch.object(os, "write", write):
+                    status, reply = self._reply(s, data)
+                    self.assertEqual(status, 200)
+                    self.assertEqual(reply["ok"], not fail)
+                    if fail:
+                        self.assertEqual(reply["code"], "input_incomplete")
+                        self.assertFalse(s.write(b"suffix"))
+                expected = data.encode()[:2] if fail else data.encode()
+                self.assertEqual(bytes(written), expected)
+                self.assertEqual(os.read(r, 1024), expected)
 
     def test_cursor_is_the_output_end(self):
         class S(object):
@@ -3285,6 +3405,20 @@ class TestReadLoopDrainsOnStop(unittest.TestCase):
     """What the remote printed just before the session stopped (a logout
     message, a shell's exit sequences) is still in the PTY when the loop
     exits; the drain in _read_loop's finally must deliver it."""
+
+    def test_readable_pty_above_select_limit(self):
+        import fcntl
+        import resource
+        if resource.getrlimit(resource.RLIMIT_NOFILE)[0] <= 1024:
+            self.skipTest("cannot allocate fd 1024 at this process limit")
+        master, slave = os.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        high = fcntl.fcntl(master, fcntl.F_DUPFD, 1024)
+        self.addCleanup(os.close, high)
+        os.write(slave, b"ready")
+        self.assertTrue(server._wait_fd(high, 1))
+        self.assertEqual(os.read(high, 5), b"ready")
 
     def test_pending_pty_output_is_drained_after_stop(self):
         import pty
