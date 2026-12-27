@@ -15,12 +15,14 @@ a short-lived (non-persistent) session instead.
 
 ## How reattach works
 
-Each persistent pane stores its slot id in browser `localStorage`
-alongside the connection record (the `websh_panes` manifest, which also
-holds the tabs, their order, each tab's split layout and the tab in
-front). On refresh, the frontend re-opens every pane of every tab with
-the same slot id and tmux re-attaches you to the existing session -
-panes in background tabs included. A manifest written before tabs
+Each browser tab stores its own `websh_panes` manifest in
+`sessionStorage`, including slot ids, connection records, tab order,
+split layouts and the active tab. A copy in `localStorage` provides
+a layout for a fresh tab, where manual and Prompt connections need
+credentials again. On refresh the frontend uses the tab's own manifest
+and re-attaches each pane with its original slot id once the
+[credentials](encryption.md) are available. This includes panes in
+background tabs. A manifest written before tabs
 existed loads as one tab holding its layout. Slot ids are per pane instance — closing a pane with `[x]`
 does not free the slot for reuse.
 

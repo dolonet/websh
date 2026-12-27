@@ -70,6 +70,59 @@ class TestConfigLoading(unittest.TestCase):
         self.assertEqual(cfg["connections"], [])
         self.assertFalse(cfg["restrict_hosts"])
 
+    def test_required_config_refuses_missing_or_invalid_before_binding(self):
+        # The switch is read at import. Stop at the first background
+        # thread even on a regression, without actually binding a port.
+        guard = ("import server, sys; "
+                 "server.Thread = server.Server = server.UnixServer = "
+                 "lambda *a, **k: sys.exit(42); server.main()")
+        cfg = os.path.join(self.tmpdir, "websh.json")
+        for path, data, required, expected in (
+                ("", None, "1", 1), (cfg, None, "1", 1),
+                (cfg, None, "0", 42),
+                (cfg, {"denied_hosts": "blocked.example"}, "1", 1),
+                (cfg, {"restrict_hosts": True}, "1", 42)):
+            with self.subTest(path=path, data=data, required=required):
+                if data is not None:
+                    self._write_config(data)
+                env = dict(os.environ, WEBSH_CONFIG=path, WEBSH_CONFIG_REQUIRED=required)
+                for k in ("WEBSH_AUTH_HEADER", "WEBSH_VAULT_ENABLE", "WEBSH_REQUIRE_VAULT"):
+                    env.pop(k, None)
+                run = subprocess.run([sys.executable, "-c", guard], env=env,
+                                     cwd=os.path.dirname(server.__file__),
+                                     capture_output=True, timeout=10)
+                self.assertEqual(run.returncode, expected, run.stderr)
+                if expected == 1:
+                    self.assertIn(b"refusing to start", run.stderr)
+
+    def test_invalid_policy_keeps_the_whole_last_good_snapshot(self):
+        entry = {"name": "office", "host": "a.example", "allowed_users": ["alice"]}
+        path = self._write_config({"restrict_hosts": True, "connections": [entry],
+                                   "denied_hosts": ["blocked.example"]})
+        good = server.load_config()
+        self.assertEqual(good["connections"][0]["allowed_users"], ["alice"])
+        self.assertEqual(good["denied_host_set"], {"blocked.example"})
+        changes = [
+            {"restrict_hosts": "false"}, {"denied_hosts": "blocked.example"},
+            {"denied_hosts": ["blocked.example", "10.0.0.0/99"]},
+            {"connections": {}},
+        ]
+        for change in ({"allowed_users": "alice"}, {"denied_users": ["root", None]},
+                       {"allowed_users": ["alice", ""]}, {"port": True}, {"host": ""}):
+            changes.append({"connections": [dict(entry, **change)]})
+        for i, change in enumerate(changes + [{"restrict_hosts": False}]):
+            with self.subTest(change=change):
+                with open(path, "w") as f:
+                    json.dump(change, f)
+                os.utime(path, (100 + i, 100 + i))
+                cfg = server.load_config()
+                if i < len(changes):
+                    self.assertEqual(cfg, good)
+                    self.assertTrue(server._config_unusable)
+                else:
+                    self.assertFalse(cfg["restrict_hosts"])
+                    self.assertIsNone(server._config_unusable)
+
     def test_broken_config_keeps_the_last_good_policy(self):
         """A running server with restrict_hosts and a deny-list used to
         drop both the moment websh.json stopped parsing (a trailing comma
@@ -545,9 +598,10 @@ class TestParseDeniedHosts(unittest.TestCase):
     """Unit tests for _parse_denied_hosts splitting hostnames vs IP/CIDR."""
 
     def test_empty_or_missing(self):
-        h, n = server._parse_denied_hosts(None)
-        self.assertEqual(h, frozenset())
-        self.assertEqual(n, ())
+        # load_config supplies [] when the key is absent. JSON null
+        # is an explicit malformed policy, never a request to clear it.
+        with self.assertRaises(ValueError):
+            server._parse_denied_hosts(None)
         h, n = server._parse_denied_hosts([])
         self.assertEqual(h, frozenset())
         self.assertEqual(n, ())
@@ -576,15 +630,17 @@ class TestParseDeniedHosts(unittest.TestCase):
 
     def test_mixed(self):
         h, n = server._parse_denied_hosts(
-            ["evil.com", "10.0.0.0/8", "127.0.0.1", "  ", "", None, 42])
+            ["evil.com", "10.0.0.0/8", "127.0.0.1"])
         self.assertEqual(h, frozenset({"evil.com"}))
         self.assertEqual(len(n), 2)
+        for bad in ("  ", "", None, 42):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                server._parse_denied_hosts(["evil.com", "10.0.0.0/8", bad])
 
-    def test_invalid_string_treated_as_hostname(self):
-        # "not-an-ip!!" is not parseable as ip_network → goes to host_set
-        h, n = server._parse_denied_hosts(["not-an-ip!!"])
-        self.assertEqual(h, frozenset({"not-an-ip!!"}))
-        self.assertEqual(n, ())
+    def test_invalid_address_rejected(self):
+        for bad in ("not-an-ip!!", "10.0.0.0/99", "127.0.0.999", "2001:db8::/129"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                server._parse_denied_hosts([bad])
 
 
 class TestResolveHostIPs(unittest.TestCase):

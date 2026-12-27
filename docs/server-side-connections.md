@@ -25,6 +25,15 @@ See `websh.json.example` for a full example including SSH key auth and custom SS
 > the directory diagram in [`deployment.md`](deployment.md#shared-hosting-php--python),
 > set the `WEBSH_CONFIG` environment variable.
 
+If this file controls access, set `WEBSH_CONFIG_REQUIRED=1` in the
+backend environment so a missing path stops startup. Use JSON booleans
+for `restrict_hosts` and `isolate_storage`. Each member of `connections`
+must be an object with a valid host, an optional integer port (1–65535),
+and a valid login if fixed. Supply SSH options as an object. User lists
+and `denied_hosts` must be arrays of nonempty strings with valid logins
+or destinations. A malformed policy rejects the whole update. On reload
+the server keeps the last good configuration until the file is fixed.
+
 ## Per-connection SSH options
 
 Override default SSH behavior for specific connections:
@@ -112,12 +121,24 @@ card) are rejected. With a single connection, the UI auto-selects it on
 load — Ready connects immediately, Prompt surfaces the locked form ready
 for a password.
 
+When a saved card uses a Prompt profile it gets the same current SSH
+options as a direct connection through that profile, including host key
+checks and jump hosts. These replace all SSH options on the card. The
+server selects the named Prompt only if its host and port match the
+stored destination. With `restrict_hosts` on, an absent or stale name
+falls back to the first Prompt matching that host and port. Its fixed
+username or user lists still apply. Ready profiles cannot authorize cards.
+
+With `restrict_hosts` off, every saved card must pass `denied_hosts`.
+An explicitly named, matching Prompt also requires its permitted login
+and supplies the SSH policy. Cards without a matching name follow the
+manual path and inherit no profile options, even at the same address.
+
 ## Security note on user lists
 
 `allowed_users` / `denied_users` are enforced on the **named** connection
-flow (`{connection: "<name>"}` on `/api/connect`) and, under
-`restrict_hosts`, on saved credential cards too — via the prompt connection
-their host:port matches. When `restrict_hosts` is off, the free manual form
+flow (`{connection: "<name>"}` on `/api/connect`) and on saved credential
+cards using a Prompt profile. When `restrict_hosts` is off, the free manual form
 and raw manual-path POSTs are not bound by those lists — they're a
 UX-guided allowlist for your team, not a hardening boundary against a
 determined caller. Combine with `restrict_hosts: true` if you need the

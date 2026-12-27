@@ -8,7 +8,7 @@ Tunables for `server.py`. Each knob resolves in this order:
 2. `<NAME>` environment variable (the names in the table below);
 3. the optional `"server"` object in `websh.json` — the only plane a
    shared-hosting deployment can reliably write to (`api.php`'s
-   auto-start guarantees only `WEBSH_CONFIG` and `PORT`; whether
+   auto-start guarantees only `WEBSH_CONFIG` and `WEBSH_SOCKET`; whether
    anything else survives into the environment depends on the host):
 
    ```json
@@ -27,7 +27,8 @@ Env-only exceptions — a writable `websh.json` must not be able to
 change these, so a `"server"` key with one of these names is ignored
 and logged as a `WARN` at startup (as is any name no knob reads):
 
-- `WEBSH_CONFIG` (it locates the JSON);
+- `WEBSH_CONFIG` and `WEBSH_CONFIG_REQUIRED` control where the file lives
+  and whether it is mandatory;
 - `HOST`, `TRUSTED_PROXIES` — rebinding the loopback-only server to a
   public interface, or taking over X-Forwarded-For trust;
 - `WEBSH_SOCKET`: choosing the filesystem path the backend binds and
@@ -46,11 +47,12 @@ and logged as a `WARN` at startup (as is any name no knob reads):
 | `SESSION_TIMEOUT` | `300` | Idle timeout in seconds |
 | `MAX_SESSIONS` | `50` | Max concurrent SSH sessions |
 | `MAX_SESSIONS_PER_IP` | `0` | Max concurrent sessions per source IP (`0` disables; counts foreground + background together) |
-| `WEBSH_CONFIG` | *(unset)* | Path to `websh.json`. `server.py` loads a config only when this is set; the PHP proxy computes a default (`../../websh.json`). A path that does not exist means "no config". A file that exists but cannot be read or parsed stops the server from starting; if it breaks while the server runs, the last version that loaded stays in force (logged at ERROR) until it is fixed - it never falls back to the permissive empty config. |
+| `WEBSH_CONFIG` | *(unset)* | Path to `websh.json`. The PHP proxy supplies a default (`../../websh.json`). A missing file at startup is optional by default. An unreadable file or invalid [connection policy](server-side-connections.md) stops startup. A failed reload logs an error and keeps the last good policy, including when a previously loaded file disappears. |
+| `WEBSH_CONFIG_REQUIRED` | `0` | **Env-only.** Set to `1` for installations relying on `websh.json` for access control. The server refuses to listen if `WEBSH_CONFIG` is unset or the file is absent. A valid configuration may still permit free-form connections. |
 | `WEBSH_VAULT_ENABLE` | `0` | Set to `1` to enable the encrypted credential vault endpoints and saved-credential UI (requires `cryptography`). The bundled `websh.service` and Docker image ship the dependency and a writable creds path, so enabling the vault there is a one-line opt-in. See [`encryption.md`](encryption.md). |
 | `WEBSH_CREDS_PATH` | *(sibling of `WEBSH_CONFIG`)* | **Env-only.** Path to the encrypted credential store `websh.creds.json`. See [`encryption.md`](encryption.md). Created lazily on first user save with mode `0600`. |
 | `WEBSH_SEALED_KEY_FILE` | `websh.sealed.key` next to the credential store (`WEBSH_CREDS_PATH`'s directory) | **Env-only.** The sealed channel's identity key (ECDSA P-256, PEM). Created with mode `0600` on first start when missing; its fingerprint is logged at start (`sealed channel: identity …`) and pinned by browsers on first use, so keep it across reinstalls - a new key makes every browser that pinned the old one ask whether to trust it. An existing file that cannot be read or is not a P-256 key is never overwritten: sealed mode stays unavailable (logged at `ERROR`). Needs `cryptography`; independent of `WEBSH_VAULT_ENABLE`. See [`security.md`](security.md#sealed-traffic). |
-| `WEBSH_REQUIRE_VAULT` | `0` | Set to `1` to make legacy plaintext credentials in `websh.json` a fatal startup error (forces migration to the vault) instead of a warning. If the file is edited into that state while the server runs, the config is served as empty and one `ERROR` is logged per file version. See [`encryption.md`](encryption.md). |
+| `WEBSH_REQUIRE_VAULT` | `0` | Set to `1` to make legacy plaintext credentials in `websh.json` a fatal startup error (forces migration to the vault) instead of a warning. If the file is edited into that state while the server runs, the last good policy stays in force and the server logs an error. See [`encryption.md`](encryption.md). |
 | `TRUSTED_PROXIES` | `127.0.0.1` | Comma-separated IPs to trust `X-Forwarded-For` (and `WEBSH_AUTH_HEADER`) from |
 | `WEBSH_AUTH_HEADER` | *(unset)* | **Env-only.** Header-trust authentication: set to a header name (e.g. `Remote-User` from oauth2-proxy/Authelia) and every request except `/api/ping` requires it; sessions are stamped with their creator's identity and cross-user access is `403`. The header is only read from `TRUSTED_PROXIES` peers. Mutually exclusive with `WEBSH_VAULT_ENABLE` — the server refuses to start with both set (the vault is keyed by a client-supplied id, not by identity). See [`security.md`](security.md#header-trust-authentication). |
 | `MAX_BG_SESSIONS` | `50` | Max background SSH sessions (file upload/download) |
@@ -73,7 +75,7 @@ and logged as a `WARN` at startup (as is any name no knob reads):
 | `WEBSH_TMUX_CAPTURE_BYTES` | `16777216` (16 MiB) | Absolute byte ceiling on a tmux capture; output past it is truncated to the freshest tail with a marker. |
 | `WEBSH_INPUT_LAT_INTERVAL` | `300` | Length of a window of the server's `input_lat` log lines (one line per session that received input in it, written by the 30 s cleanup tick after the window ends; see [`protocol.md`](protocol.md#post-apiclient_lat)). Meant to be shortened by tests. |
 | `WEBSH_ACCESS_LOG` | *(unset)* | **Env-only.** Path to a JSON-line access log; when unset, no access log is written. See [`security.md`](security.md#access-log) for the record format. |
-| `WEBSH_RECORD_DIR` | *(unset)* | **Env-only.** Opt-in session recording: directory for one [asciicast v2](https://docs.asciinema.org/manual/asciicast/v2/) `.cast` file per session (created `0600`, named `<timestamp>-<sid>.cast`; replayable with `asciinema play`). Output-only — keystrokes are never recorded. Best-effort: a write failure disables recording for that session, never the session itself. Mind retention/privacy — see [`security.md`](security.md#session-recording). |
+| `WEBSH_RECORD_DIR` | *(unset)* | **Env-only.** Opt-in session recording: directory for one [asciicast v2](https://docs.asciinema.org/manual/asciicast/v2/) `.cast` file per session (created `0600`, named `<timestamp>-<audit-label>.cast`; replayable with `asciinema play`). Output-only — keystrokes are never recorded. Best-effort: a write failure disables recording for that session, never the session itself. Mind retention/privacy — see [`security.md`](security.md#session-recording). |
 | `WEBSH_RECORD_INPUT` | *(ignored)* | Keystroke recording is hard-disabled: the `"i"` event is never written, whatever this is set to. Setting it only produces a startup `WARN`. See [`security.md`](security.md#session-recording). |
 | `WEBSH_RECORD_MAX_BYTES` | `67108864` (64 MiB) | Per-recording ceiling; hitting it stops that recording with one `WARN` and never touches the session. `0` disables the cap. |
 

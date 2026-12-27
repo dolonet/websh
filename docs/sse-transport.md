@@ -36,7 +36,7 @@ and the auth flag, then close. Comment heartbeats (`: keepalive\n\n`)
 go out every 15 s if no real data has flowed, so middleboxes don't
 idle the connection.
 
-After the headers we emit two priming writes. First a comment line
+For a live session we emit two priming writes. First a comment line
 (`: ok\n\n`) — purely human-readable, useful when inspecting the
 stream with curl or in DevTools. Second, a real (empty) `event: data`
 frame. The frame is what actually disarms the frontend's first-message
@@ -44,7 +44,8 @@ timer: EventSource doesn't fire any event for SSE comments, so the
 comment alone proves nothing client-side. Buffering proxies hold the
 body and never let the frame through (timer fires, fallback to
 long-poll). A healthy channel — including a session that has nothing
-to print yet — flushes it instantly.
+to print yet — flushes it instantly. A session that has already ended
+skips the empty event. Its remaining output or `end` proves delivery.
 
 ### Fallback: long-poll (`GET /api/output`)
 
@@ -279,18 +280,17 @@ ACK from the client, which is overkill — the practical result is
 
 ## Disconnect idempotency
 
-SSE delivers the session-end signal as up to three frames:
-`{data, alive:false}` (last shell output), `{data:"tail", alive:false}`
-(any bytes added between the previous read and the close), and
-`event:end{alive:false}`. The browser's `EventSource` may dispatch
-all three before our `close()` takes effect — the spec lets the
-implementation queue events that arrive over the wire ahead of
-close. Each frame would otherwise re-run the disconnect path:
-banner, `showReconnectBar`, `saveSessions`, all duplicated.
+The PTY reader publishes completion after draining output, reaping
+the child, classifying authentication failure and appending the reset.
+All three output paths check that publication and the final position
+after reading. A prefix stays nonterminal even if the child has since
+exited. The last SSE data frame can signal the end and is followed by
+`event: end`. A browser may dispatch both before `close()` takes effect.
 
 `handleOutputPayload` enforces idempotency by structure:
 
 ```js
+if (sid !== undefined && p.sid !== sid) return true;
 if (r.error) { if (!p.sid) return true; ...handle... }
 p.connecting = false;
 if (r.data) { ...always render... }
@@ -299,11 +299,9 @@ if (r.auth_failed) { ...handle..., p.sid = null }
 if (r.alive === false) { ...handle..., p.sid = null }
 ```
 
-The guard sits **after** the `r.data` handler, not before — a
-tail-drain frame still has bytes that need to land in the terminal,
-even if we already wrote the closed-banner. The terminal-state
-branches all null `p.sid` on the first call, so subsequent frames
-hit the guard and exit cleanly.
+The terminal-state branches clear `p.sid` after rendering the last
+payload. The stale-session guard drops all later events from that
+stream, including any queued `end` event.
 
 ## At most one `/api/stream` per session (the newest wins, not too often)
 

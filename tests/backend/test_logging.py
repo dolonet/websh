@@ -70,7 +70,7 @@ class TestAccessLogEmit(unittest.TestCase):
     def test_writes_one_json_line_with_required_fields(self):
         server.ACCESS_LOG_PATH = self.logpath
         server._access_log_emit("connect", "1.2.3.4", result="ok",
-                                target_host="srv.example", sid="abc")
+                                target_host="srv.example", sid=str(uuid.uuid4()))
         recs = self._read_lines()
         self.assertEqual(len(recs), 1)
         r = recs[0]
@@ -81,9 +81,22 @@ class TestAccessLogEmit(unittest.TestCase):
         # Custom fields
         self.assertEqual(r["result"], "ok")
         self.assertEqual(r["target_host"], "srv.example")
-        self.assertEqual(r["sid"], "abc")
+        self.assertRegex(r["sid"], r"^[0-9a-f]{16}$")
         # ts is ISO-Z UTC format
         self.assertTrue(r["ts"].endswith("Z"), r["ts"])
+
+    def test_error_with_request_url_replaces_embedded_sid_in_both_logs(self):
+        server.ACCESS_LOG_PATH = self.logpath
+        sid = str(uuid.uuid4())
+        message = "error on /api/download?session_id=" + sid
+        with unittest.mock.patch.object(sys, "stderr", io.StringIO()) as err:
+            server._log("WARN", message)
+        server._access_log_emit("download", "127.0.0.1", sid=sid, error=message)
+        record, = self._read_lines()
+        self.assertNotIn(sid, err.getvalue() + json.dumps(record))
+        self.assertRegex(record["sid"], r"^[0-9a-f]{16}$")
+        self.assertIn(record["sid"], record["error"])
+        self.assertIn(record["sid"], err.getvalue())
 
     def test_appends_multiple_records(self):
         server.ACCESS_LOG_PATH = self.logpath
@@ -466,6 +479,45 @@ class TestAccessLogDisconnectEvents(LiveServerCase):
             server.sessions[sid] = s
         return s
 
+    def test_audit_label_links_access_stderr_and_cast_without_granting_access(self):
+        def record_only(session, host, port, user, cols, rows):
+            session._control_path = None
+            session._child_reaped = True   # no child was spawned
+            session._rec_open(cols, rows)
+
+        err = io.StringIO()
+        with tempfile.TemporaryDirectory() as d, \
+                unittest.mock.patch.object(server, "WEBSH_RECORD_DIR", d), \
+                unittest.mock.patch.object(server, "_rate_limits", {}), \
+                unittest.mock.patch.object(server.SSHSession, "_spawn", record_only), \
+                unittest.mock.patch.object(server.SSHSession, "_read_loop", lambda s: None), \
+                unittest.mock.patch.object(sys, "stderr", err):
+            labels = set()
+            for _ in range(2):
+                reply, code = self._post("/api/connect", {
+                    "host": "192.0.2.1", "username": "alice", "password": "fixture",
+                })
+                self.assertEqual(code, 200)
+                sid = reply["session_id"]
+                try:
+                    record = self._read_records()[-1]
+                    self.assertEqual(record["event"], "connect")
+                    label = record["sid"]
+                    self.assertRegex(label, r"^[0-9a-f]{16}$")
+                    labels.add(label)
+                    self.assertIn(label, err.getvalue())
+                    self.assertTrue(any(f.endswith("-" + label + ".cast") for f in os.listdir(d)))
+                    _, status = self._post("/api/resize", {"session_id": label, "cols": 90, "rows": 24})
+                    self.assertEqual(status, 404)
+                finally:
+                    self._post("/api/disconnect", {"session_id": sid})
+                records = self._read_records()
+                self.assertEqual(records[-1]["event"], "disconnect")
+                self.assertEqual(records[-1]["result"], "closed")
+                self.assertEqual(records[-1]["sid"], label)
+                self.assertNotIn(sid, err.getvalue() + json.dumps(records) + str(os.listdir(d)))
+            self.assertEqual(len(labels), 2, "independent sessions need distinct labels")
+
     def test_disconnect_terminate_false_logs_closed(self):
         sid = "12345678-1234-1234-1234-aaaaaaaaaaaa"
         s = self._seed(sid, host="srv.example")
@@ -476,7 +528,8 @@ class TestAccessLogDisconnectEvents(LiveServerCase):
         d = [r for r in recs if r["event"] == "disconnect"]
         self.assertEqual(len(d), 1, recs)
         self.assertEqual(d[0]["result"], "closed")
-        self.assertEqual(d[0]["sid"], sid)
+        self.assertRegex(d[0]["sid"], r"^[0-9a-f]{16}$")
+        self.assertNotIn(sid, json.dumps(recs))
         self.assertEqual(d[0]["terminate"], False)
         self.assertEqual(d[0]["target_host"], "srv.example")
         self.assertNotIn("error", d[0])
@@ -654,7 +707,8 @@ class TestTransferAccessLog(LiveServerCase):
         recs = self._records("download")
         self.assertEqual(len(recs), 1, "one download record; got " + repr(recs))
         r = recs[0]
-        self.assertEqual(r["sid"], sid)
+        self.assertRegex(r["sid"], r"^[0-9a-f]{16}$")
+        self.assertNotIn(sid, json.dumps(recs))
         self.assertEqual(r["bytes"], len(payload))
         self.assertEqual(r["result"], "ok")
         self.assertEqual(r["target_host"], "h.example")
@@ -677,7 +731,8 @@ class TestTransferAccessLog(LiveServerCase):
         recs = self._records("upload")
         self.assertEqual(len(recs), 1, "one upload record; got " + repr(recs))
         r = recs[0]
-        self.assertEqual(r["sid"], sid)
+        self.assertRegex(r["sid"], r"^[0-9a-f]{16}$")
+        self.assertNotIn(sid, json.dumps(recs))
         self.assertEqual(r["bytes"], len(data))
         self.assertEqual(r["result"], "ok")
         self.assertEqual(r["target_host"], "h.example")

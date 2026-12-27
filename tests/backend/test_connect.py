@@ -56,6 +56,34 @@ class TestPromptConnectHTTP(LiveServerCase):
         fixed = next(c for c in body["connections"] if c["name"] == "fixed")
         self.assertEqual(fixed["username"], "ops")
 
+    def test_named_target_checked_before_spawn_including_fixed_user(self):
+        # The profile may have changed since GET config. The username
+        # on a fixed-user connection is the one the server will use.
+        target = {"host": "fx.example.com", "port": 22, "username": "ops"}
+        request = {"connection": "fixed", "username": "old", "password": "fixture"}
+        with unittest.mock.patch.object(server, "SSHSession") as spawn, \
+                unittest.mock.patch.object(server, "CONNECT_SETTLE_TIME", 0), \
+                unittest.mock.patch.dict(server.sessions, clear=True):
+            spawn.return_value = unittest.mock.Mock(
+                alive=True, auth_failed=False, tmux_cmd="tmux", is_background=False)
+            for change in ({"host": "old.example"}, {"port": 2222}, {"username": "old"}):
+                with self.subTest(change=change):
+                    reply, code = self._post("/api/connect", dict(
+                        request, expected_target=dict(target, **change)))
+                    self.assertEqual(code, 409)
+                    self.assertEqual(reply["code"], "target_changed")
+                    spawn.assert_not_called()
+            for bad in (None, [], {}, dict(target, port=True)):
+                with self.subTest(target=bad):
+                    _, code = self._post("/api/connect", dict(request, expected_target=bad))
+                    self.assertEqual(code, 400)
+                    spawn.assert_not_called()
+            for body in (request, dict(request, expected_target=target)):
+                # Older clients omit the optional field.
+                _, code = self._post("/api/connect", body)
+                self.assertEqual(code, 200)
+                self.assertEqual(spawn.call_args.kwargs["username"], "ops")
+
     def test_prompt_requires_username(self):
         body, code = self._post("/api/connect", {
             "connection": "free", "password": "x", "cols": 80, "rows": 24
@@ -1757,7 +1785,9 @@ class TestHeaderTrustAuth(unittest.TestCase):
                 time.sleep(0.02)
             self.assertIsNotNone(rec, "no authz_denied record")
             self.assertEqual(rec["auth_user"], "mallory")
-            self.assertEqual(rec["sid"], sid)
+            self.assertNotIn(sid, json.dumps(rec))
+            self.assertRegex(rec["sid"], r"^[0-9a-f]{16}$")
+            self.assertEqual(rec["sid"], server._audit_id(sid))
         finally:
             server.ACCESS_LOG_PATH = orig
             import shutil as _sh
@@ -1784,6 +1814,15 @@ class TestFailedSpawnLeavesNothingBehind(unittest.TestCase):
         after = set(glob.glob(os.path.join(tmp, "websh_key_*.pem")))
         self.assertEqual(after - before, set(),
                          "private key left on disk after a failed spawn")
+
+    def test_reader_start_failure_removes_the_key(self):
+        with tempfile.TemporaryDirectory() as d, \
+                unittest.mock.patch.object(tempfile, "tempdir", d), \
+                unittest.mock.patch.object(server.SSHSession, "_spawn"), \
+                unittest.mock.patch.object(server.Thread, "start", side_effect=RuntimeError("test")):
+            with self.assertRaisesRegex(RuntimeError, "test"):
+                server.SSHSession("test", "example", 22, "u", "", 80, 24, key="fixture")
+            self.assertEqual(os.listdir(d), [])
 
     def test_close_after_failed_fork_does_not_touch_a_child(self):
         # No fork happened, so there is no pid to signal: close() must

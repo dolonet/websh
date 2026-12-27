@@ -62,17 +62,47 @@ non-persistent sessions. Errors: `429` rate limit / session caps,
 `403` deny-list or user-list rejection, `404` unknown named
 connection / saved entry, `400` validation, `500` spawn failure.
 
+Named connections (Prompt and Ready) accept an optional
+`expected_target` object with the exact `host` (string), `port` (integer)
+and `username` (string) the user chose. The server compares all three
+against the resolved destination, including any fixed login. A mismatch
+returns `409 {"code":"target_changed","error":"connection target changed"}`
+before starting SSH. Malformed objects return `400`. Clients should ask
+the user to review a changed target before connecting again. An omitted
+object keeps the previous behavior.
+
+On a saved card, `connection` is an optional Prompt name for selecting
+the [SSH policy](server-side-connections.md#restrict-mode). The vault
+record determines the destination.
+
+Starting sessions count toward the foreground, background and per-IP
+limits. Once SSH exits and its reader releases the resources, the slot
+becomes available. The same owner can still read retained output for
+the normal `SESSION_TIMEOUT` period measured from completion. Reading it
+does not extend this period. At most `MAX_SESSIONS + MAX_BG_SESSIONS`
+completed sessions are retained, with the oldest evicted first.
+
 ### POST /api/input
 Body: `session_id`, `data` (UTF-8 keystrokes). Reply:
 `{"ok": bool, "alive": bool, "cursor": int}`. `cursor` is the offset of
 the end of the session's output so far: a client still behind it a
 couple of seconds later knows its output channel is not delivering and
 restarts it (see `docs/sse-transport.md`, "Silent connection death").
+Only `ok: true` acknowledges a complete PTY write. A write failure
+returns HTTP 200 with `ok: false`, `code: "input_incomplete"` and the
+usual `alive` and `cursor`. Some bytes may have arrived. Neither retry
+that input nor send its already queued continuation on its own. A
+failed write stops the SSH connection and leaves the final output
+available. A request timing out while waiting for an earlier writer
+has not touched the PTY and does not stop that writer.
 
 ### GET /api/output?session_id=
 Long-poll: waits up to ~10 s for PTY output. Reply:
 `{"data": base64, "alive": bool, "auth_failed": bool}`. An empty
-`data` with `alive: true` is a keepalive; `alive: false` is terminal.
+`data` with `alive: true` is a keepalive. All output transports defer
+`alive: false` and `auth_failed: true` until the PTY reader has finished
+and this reader has received all retained bytes. Render the data in a
+terminal payload before closing the session.
 
 ### POST /api/output_many
 Available when `/api/config` advertises `output_batch: true`. Body:
@@ -90,7 +120,8 @@ and another user's session gets `status: 403` and a forbidden payload.
 Such errors do not discard output from other entries. Bad bodies get an
 HTTP 400; a shutdown gets an HTTP 503 with `code: restarting`.
 One reply carries at most 1 MiB of raw terminal bytes, shared evenly
-between entries. Each cursor advances only across the bytes returned;
+among panes with output. Unused shares go to panes with more output
+pending. Each cursor advances only across the bytes returned;
 the next call retrieves the remainder without skipping output.
 If a session has ended but still has retained output after that cursor,
 its payload stays `alive: true` and `auth_failed: false` until those
@@ -109,14 +140,16 @@ capability.
 SSE variant of `output` (one concurrent stream per session; a second
 attach takes the slot over from the first, which ends - `409` only if
 the holder cannot step aside within ~2 s). Framing: a
-`: ok` comment primer plus an empty *named* `event: data` event (the
+`: ok` comment plus, on a live session, an empty *named* `event: data` event (the
 client's buffering-proxy detection depends on receiving it promptly),
 then named `event: data` events carrying the same JSON payload shape
 as `output`, a heartbeat every 15 s of silence (a `: keepalive`
 comment for proxies plus a named `event: ping` the client can see),
 and a final
 `event: end` + `data: {"alive": false, ...}`. Note the events are
-named — a bare `EventSource.onmessage` consumer sees nothing.
+named — a bare `EventSource.onmessage` consumer sees nothing. On reconnect
+to an ended session the first event carries the remaining data or is
+`end` if there is none.
 
 #### Output cursor (lossless reconnect)
 Both endpoints accept `&since=<n>`: the absolute byte offset of the

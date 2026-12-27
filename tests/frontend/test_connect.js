@@ -134,8 +134,8 @@ function makeFetch(plan, log, state) {
   const st = state || {dead: false};
   const NEVER = new Promise(() => {});
   const dead = () => !!st.dead;
-  const reply = resp => dead() ? NEVER
-    : ({json: () => dead() ? NEVER : Promise.resolve(resp)});
+  const reply = (resp, status = 200) => dead() ? NEVER
+    : ({status, json: () => dead() ? NEVER : Promise.resolve(resp)});
   const fn = function(url, init) {
     const u = new URL(url, 'http://x/');
     const action = u.searchParams.get('action');
@@ -148,7 +148,7 @@ function makeFetch(plan, log, state) {
       if (p.once) plan.splice(i, 1);
       const resp = typeof p.response === 'function' ? p.response(body) : p.response;
       const d = p.delay || 1;
-      return sleep(d).then(() => reply(resp));
+      return sleep(d).then(() => reply(resp, p.status));
     }
     // Keep the test moving on unexpected actions (output polls after a
     // test's assertions have already run, for example).
@@ -3810,10 +3810,12 @@ test('manual pane: plaintext stored in sessionStorage, NOT in localStorage manif
   ok(rec.via === 'manual', 'manual via tag; got via=' + rec.via);
   ok(!('password' in rec) && !('key' in rec) && !('key_pass' in rec),
      'no plaintext credential fields in localStorage manifest');
-  // sessionStorage should hold them, keyed by the live pane id.
+  // A DOM id (p1 in every tab) cannot be the credential lookup key.
   const ss = JSON.parse(win.sessionStorage.getItem('websh_panes_session') || '{}');
   const ids = Object.keys(ss);
   ok(ids.length === 1, 'one entry in sessionStorage; got ' + ids.length);
+  ok(/^[A-Z2-7]{26}$/.test(ids[0]) && rec.secret_id === ids[0],
+     'the manifest refers to the random storage key');
   ok(ss[ids[0]].password === 'verysecret',
      'sessionStorage holds the plaintext password');
   cleanup(env);
@@ -3924,56 +3926,45 @@ test('Enter in the login form connects; Enter in Options does not', async () => 
   cleanup(env);
 });
 
+// Let the product bind each secret, then perform a real reload into a
+// fresh window. The pane id counter starts over at p1 on each page.
+async function savedSplits(removeMiddle) {
+  const env = await mkTabEnv(TAB_PLAN()); const win = env.win;
+  const a = await tConnect(win, 'h1', {user: 'u1', password: 'pw1'});
+  const b = await tSplit(win, a, 'h', 'h2', {user: 'u2', password: 'pw2'});
+  await tSplit(win, a, 'v', 'h3', {user: 'u3', password: 'pw3'});
+  ok(win.eval('loadManifest().tabs[0].layout.a.b.pane') === 'p3', 'p3 precedes p2 in the layout');
+  if (removeMiddle) win.closePane(b.id);
+  const snap = snapshotStorage(win);
+  cleanup(env);
+  return snap;
+}
+
 test('F5 after splits: every pane reconnects with ITS OWN password', async () => {
   // build() mints ids in layout order while the manifest is walked in
   // creation order, so after splits old->new ids are a permutation
   // (old p3 -> new p2, old p2 -> new p3). Re-keying secrets in place
   // wrote h2's password over p3's before p3's was read: h3 got pw2.
-  const connects = [];
-  const plan = [
-    {action: 'config', response: {restrict_hosts: false, connections: []}},
-    {action: 'connect', response: (body) => {
-      connects.push(body);
-      return {session_id: 'sid-' + body.host, alive: true};
-    }},
-    {action: 'resize', response: {ok: true}},
-    {action: 'output', response: {data: '', alive: true}},
-  ];
-  const env = await mkEnv(plan); const win = env.win;
-  const rec = (h) => ({label: h, via: 'manual', host: h, port: 22, user: 'u',
-                       auth: 'pw', persistent: false, slot_id: null,
-                       tmux_cmd: 'tmux', cols: 80, rows: 24});
-  // Layout order p1, p3, p2 (p1 split right -> p2, then p1 split down -> p3).
-  win.localStorage.setItem('websh_panes', JSON.stringify({
-    version: 2,
-    layout: {type: 'split', dir: 'h',
-             a: {type: 'split', dir: 'v', a: {type: 'leaf', pane: 'p1'},
-                                          b: {type: 'leaf', pane: 'p3'}},
-             b: {type: 'leaf', pane: 'p2'}},
-    panes: {p1: rec('h1'), p2: rec('h2'), p3: rec('h3')},
-  }));
-  win.sessionStorage.setItem('websh_panes_session', JSON.stringify({
-    p1: {password: 'pw1'}, p2: {password: 'pw2'}, p3: {password: 'pw3'},
-  }));
-  win.eval('tryRestoreSessions()');
-  await sleep(150);
+  const env = await mkTabEnv(TAB_PLAN(), await savedSplits(false)); const win = env.win;
+  await until(() => paneList(win).filter(p => p.sid).length === 3);
+  const connects = env.log.filter(e => e.action === 'connect').map(e => e.body);
+  ok(connects.length === 3, 'one reconnect per pane');
   const byHost = {};
   connects.forEach(b => { byHost[b.host] = b.password; });
   ok(byHost.h1 === 'pw1' && byHost.h2 === 'pw2' && byHost.h3 === 'pw3',
      'each host got its own password; got ' + JSON.stringify(byHost));
-  // And the store is keyed by the NEW ids, still one secret per host,
-  // so the next F5 is right too.
+  // The DOM ids have changed places, the stable keys must follow each host.
   const store = JSON.parse(win.sessionStorage.getItem('websh_panes_session'));
-  const ps = paneList(win);
-  ps.forEach(p => {
-    ok(store[p.id] && store[p.id].password === 'pw' + p.host.slice(1),
-       p.id + ' (' + p.host + ') keyed to its own secret; got ' + JSON.stringify(store[p.id]));
+  const manifest = JSON.parse(win.sessionStorage.getItem('websh_panes') || '{}');
+  paneList(win).forEach(p => {
+    const id = manifest.panes?.[p.id]?.secret_id;
+    ok(id && store[id]?.password === 'pw' + p.host.slice(1), p.id + ' still points at its own credential');
   });
   ok(Object.keys(store).length === 3, 'no stale keys left; got ' + Object.keys(store));
   cleanup(env);
 });
 
-test('manual pane F5 fresh-tab: sessionStorage empty → toast + body has no password', async () => {
+test('manual pane F5 fresh-tab: wait for a password in the pane before connecting', async () => {
   const connects = [];
   const plan = [
     {action: 'config', response: {restrict_hosts: false, connections: [],
@@ -3999,82 +3990,48 @@ test('manual pane F5 fresh-tab: sessionStorage empty → toast + body has no pas
   }));
   win.sessionStorage.removeItem('websh_panes_session');
   win.eval('tryRestoreSessions()');
-  await sleep(150);
-  ok(connects.length === 1, 'one connect attempted');
-  const body = connects[0];
-  ok(!body.password && !body.key,
-     'no credentials sent — sessionStorage was empty');
+  await until(() => paneList(win).length === 1 && !paneList(win)[0].connecting);
+  const p = paneList(win)[0];
+  const bar = p && p.el.querySelector('[data-reconnect]');
+  const field = bar && bar.querySelector('input[type=password]');
+  ok(p && p.host === 'manual.example.com' && !p.sid && !p.password, 'destination retained without a password');
+  ok(bar && !hidden(bar) && field && !hidden(field) && !field.value, 'the pane requests a password');
+  ok(connects.length === 0, 'waiting for credentials must not submit an empty connect');
   const toasts = win.document.querySelectorAll('#toastHost .toast');
   ok(toasts.length >= 1, 'a toast was raised about missing credentials');
   cleanup(env);
 });
 
-test('manual pane F5 with gap: sessionStorage re-keyed onto new pane ids, second F5 keeps creds', async () => {
-  // Regression: pane ids reset on every module load (`'p' + ++paneCounter`),
-  // so a manifest with a gap like {p1, p3} (because p2 was closed earlier)
-  // is restored as new ids {p1, p2}. tryRestoreSessions must rewrite
-  // sessionStorage onto the new ids BEFORE connectPane, otherwise the next
-  // saveSessions() writes a manifest keyed by {p1, p2} while sessionStorage
-  // still says {p1, p3} — and a SECOND F5 cannot find the secrets and the
-  // user sees a missing-creds toast + an auth-less connect body.
-  const connects = [];
-  const plan = [
-    {action: 'config', response: {restrict_hosts: false, connections: [],
-                                    vault_enabled: true}},
-    {action: 'connect', response: (body) => {
-      connects.push(body);
-      return {session_id: 'sid-gap' + connects.length, alive: true};
-    }},
-    {action: 'resize', response: {ok: true}},
-    {action: 'output', response: {data: '', alive: true}},
-  ];
-  const env = await mkEnv(plan); const win = env.win;
-
-  // Seed: manifest with a gap (p1 + p3, no p2), sessionStorage matching
-  // the manifest. paneCounter forced to 0 so createPane mints p1, p2.
-  win.localStorage.setItem('websh_panes', JSON.stringify({
-    version: 2,
-    layout: {type: 'split', dir: 'h', flex: '',
-             a: {type: 'leaf', pane: 'p1', flex: ''},
-             b: {type: 'leaf', pane: 'p3', flex: ''}},
-    panes: {
-      p1: {label: 'one', via: 'manual', host: 'h1.example.com',
-           port: 22, user: 'u1', auth: 'pw',
-           persistent: false, slot_id: null, tmux_cmd: 'tmux',
-           cols: 80, rows: 24},
-      p3: {label: 'three', via: 'manual', host: 'h3.example.com',
-           port: 22, user: 'u3', auth: 'pw',
-           persistent: false, slot_id: null, tmux_cmd: 'tmux',
-           cols: 80, rows: 24},
-    },
-  }));
-  win.sessionStorage.setItem('websh_panes_session', JSON.stringify({
-    p1: {password: 'secret-one', key: '', key_pass: ''},
-    p3: {password: 'secret-three', key: '', key_pass: ''},
-  }));
-  win.eval('paneCounter = 0');
-
-  // First F5.
-  const r1 = win.eval('tryRestoreSessions()');
-  ok(r1 === true, 'first tryRestoreSessions returned true; got ' + r1);
-  await sleep(200);
+test('manual pane F5 with gap: secrets keep their keys through renumbering and a second reload', async () => {
+  // Closing p2 leaves p1 and p3. The next boot mints p1 and p2.
+  const snap = await savedSplits(true);
+  ok(Object.keys(JSON.parse(snap.local.websh_panes).panes).join() === 'p1,p3', 'setup: gap in pane ids');
+  const env = await mkTabEnv(TAB_PLAN(), snap); const win = env.win;
+  await until(() => paneList(win).filter(p => p.sid).length === 2);
+  ok(paneList(win).filter(p => p.sid).length === 2, 'first F5 restored both live panes');
+  const connects = env.log.filter(e => e.action === 'connect').map(e => e.body);
 
   // Two connects, in iteration order over m.panes keys = [p1, p3].
   // Layout walk mints {p1-leaf → id p1, p3-leaf → id p2}.
   ok(connects.length === 2, 'first F5 fired 2 connects; got ' + connects.length);
-  ok(connects[0].password === 'secret-one',
-     'first connect carried secret-one; got ' + connects[0].password);
-  ok(connects[1].password === 'secret-three',
-     'second connect carried secret-three; got ' + connects[1].password);
+  ok(connects[0].password === 'pw1',
+     'first connect carried pw1; got ' + connects[0].password);
+  ok(connects[1].password === 'pw3',
+     'second connect carried pw3; got ' + connects[1].password);
 
-  // sessionStorage was re-keyed: p1 stays (oldId === p.id), p3 → p2.
-  let ss = JSON.parse(win.sessionStorage.getItem('websh_panes_session') || '{}');
-  ok(ss.p1 && ss.p1.password === 'secret-one',
-     'p1 entry kept (no-op re-key); got ' + JSON.stringify(ss.p1));
-  ok(ss.p2 && ss.p2.password === 'secret-three',
-     'p3 entry re-keyed onto p2; got ' + JSON.stringify(ss.p2));
-  ok(!('p3' in ss),
-     'old p3 entry dropped from sessionStorage; got keys=' + Object.keys(ss).join(','));
+  const before = JSON.parse(snap.session.websh_panes || '{}').panes || {};
+  function checkStableKeys(w) {
+    const after = JSON.parse(w.sessionStorage.getItem('websh_panes') || '{}').panes || {};
+    const store = JSON.parse(w.sessionStorage.getItem('websh_panes_session') || '{}');
+    for (const [oldId, id, password] of [['p1', 'p1', 'pw1'], ['p3', 'p2', 'pw3']]) {
+      const key = before[oldId]?.secret_id;
+      ok(key && after[id]?.secret_id === key && store[key]?.password === password,
+         oldId + ' → ' + id + ' kept its own stable credential key');
+    }
+    ok(Object.keys(store).length === 2 && !store.p3 && !store.p2 && !store.p1,
+       'no stale or pane-number keys remain');
+  }
+  checkStableKeys(win);
 
   // No missing-creds toast on this first F5 either.
   const toasts1 = Array.from(win.document.querySelectorAll('#toastHost .toast'))
@@ -4089,35 +4046,26 @@ test('manual pane F5 with gap: sessionStorage re-keyed onto new pane ids, second
   ok(JSON.stringify(keysPost) === JSON.stringify(['p1', 'p2']),
      'manifest re-keyed by saveSessions; got keys=' + keysPost.join(','));
 
-  // Second F5: tear down in-memory panes, reset paneCounter, restore.
-  // No need to touch storage — manifest + sessionStorage already reflect
-  // the post-first-F5 state.
-  win.eval(
-    `Object.keys(panes).forEach(k => { try{panes[k].term.dispose()}catch(e){} delete panes[k]; });` +
-    `document.getElementById('panes').innerHTML = '';` +
-    `paneCounter = 0;`);
-  const beforeSecond = connects.length;
-  const r2 = win.eval('tryRestoreSessions()');
-  ok(r2 === true, 'second tryRestoreSessions returned true; got ' + r2);
-  await sleep(200);
-
-  // Two more connects fired by the second F5. Iteration over manifest
-  // keys [p1, p2] (= post-rewrite save order) with paneCounter reset 0:
-  // p1-leaf → id p1 (no-op re-key), p2-leaf → id p2 (no-op re-key).
-  const secondConnects = connects.slice(beforeSecond);
+  const next = snapshotStorage(win);
+  cleanup(env);
+  const env2 = await mkTabEnv(TAB_PLAN(), next); const w2 = env2.win;
+  await until(() => paneList(w2).filter(p => p.sid).length === 2);
+  ok(paneList(w2).filter(p => p.sid).length === 2, 'second F5 restored both live panes');
+  const secondConnects = env2.log.filter(e => e.action === 'connect').map(e => e.body);
   ok(secondConnects.length === 2, 'second F5 fired 2 connects; got ' + secondConnects.length);
-  ok(secondConnects[0].password === 'secret-one',
-     'second F5: pane 1 has secret-one; got ' + secondConnects[0].password);
-  ok(secondConnects[1].password === 'secret-three',
-     'second F5: pane 2 has secret-three; got ' + secondConnects[1].password);
+  ok(secondConnects[0].password === 'pw1',
+     'second F5: pane 1 has pw1; got ' + secondConnects[0].password);
+  ok(secondConnects[1].password === 'pw3',
+     'second F5: pane 2 has pw3; got ' + secondConnects[1].password);
 
+  checkStableKeys(w2);
   // No missing-creds toast on the second F5 — this is the regression bar.
-  const toasts2 = Array.from(win.document.querySelectorAll('#toastHost .toast'))
+  const toasts2 = Array.from(w2.document.querySelectorAll('#toastHost .toast'))
     .filter(t => t.textContent.indexOf('saved credentials') !== -1);
   ok(toasts2.length === 0,
      'second F5: no missing-creds toast (regression); got ' + toasts2.length);
 
-  cleanup(env);
+  cleanup(env2);
 });
 
 test('manual pane close: sessionStorage entry deleted with the pane', async () => {
@@ -4221,7 +4169,7 @@ test('vault F5: restore rebuilds saved-variant body from manifest', async () => 
   cleanup(env);
 });
 
-test('vault F5: legacy v2 pane record (no via) still restores via manual path', async () => {
+test('vault F5: legacy v2 manual pane keeps its destination without reusing inline credentials', async () => {
   const connects = [];
   const plan = [
     {action: 'config', response: {restrict_hosts: false, connections: [],
@@ -4250,13 +4198,11 @@ test('vault F5: legacy v2 pane record (no via) still restores via manual path', 
   }));
   const restored = win.eval('tryRestoreSessions()');
   ok(restored === true, 'legacy v2 manifest restores; got ' + restored);
-  await sleep(200);
-  ok(connects.length === 1, 'one connect fired for legacy pane');
-  const body = connects[0];
-  ok(body.host === 'legacy.example.com', 'legacy host on body');
-  ok(body.password === 'oldpw', 'legacy password on body');
-  ok(!body.vault_id && !body.conn_id,
-     'no vault fields on legacy restore body');
+  await until(() => paneList(win).length === 1 && !paneList(win)[0].connecting);
+  const p = paneList(win)[0];
+  ok(p && p.host === 'legacy.example.com' && p.user === 'u', 'legacy destination preserved');
+  ok(connects.length === 0, 'legacy inline credentials never submitted');
+  ok(!p.password && !p.key, 'legacy inline credentials unavailable to a later reconnect');
   cleanup(env);
 });
 
@@ -4402,6 +4348,8 @@ test('vault save: doConnect with iSave → /api/save POST after stable window', 
                                     vault_enabled: true}},
     {action: 'connect', response: {session_id: 'sid-vs1', alive: true}, once: true},
     {action: 'resize', response: {ok: true}},
+    {action: 'disconnect', response: {ok: true}},
+    {action: 'save_delete', response: {ok: true}},
     {action: 'save', response: (body) => { saveBody = body; return {}; }, once: true},
     {action: 'output', response: {data: '', alive: true}},
   ];
@@ -4414,7 +4362,7 @@ test('vault save: doConnect with iSave → /api/save POST after stable window', 
   $(win, 'iName').value = 'My Prod';
   win.doConnect();
   // Let the connect resolve and materialize the pane.
-  await sleep(120);
+  await until(() => paneList(win).some(p => p.sid));
   const ps = paneList(win);
   ok(ps.length === 1, 'pane materialized after connect; got ' + ps.length);
   const p = ps[0];
@@ -4434,7 +4382,7 @@ test('vault save: doConnect with iSave → /api/save POST after stable window', 
   p.connectedAt = Date.now() - 3000;
   win.handleOutputPayload(p, {data: '', alive: true});
   // Wait for the async encrypt + POST round-trip.
-  await sleep(80);
+  await until(() => win.loadSaved().length === 1);
   ok(saveBody, '/api/save was POSTed; got saveBody=' + JSON.stringify(saveBody));
   ok(/^[A-Z2-7]{26}$/.test(saveBody.vault_id), 'vault_id well-formed; got ' + saveBody.vault_id);
   ok(/^[A-Z2-7]{26}$/.test(saveBody.conn_id), 'conn_id well-formed; got ' + saveBody.conn_id);
@@ -4456,6 +4404,17 @@ test('vault save: doConnect with iSave → /api/save POST after stable window', 
      'no secrets / __ephemeralSecrets in localStorage entry');
   ok(list[0].name === 'My Prod' && list[0].auth === 'pw',
      'name and auth survived');
+  ok(p.conn_id === saveBody.conn_id && !p.password && !p.key && !p.keyPass,
+     'the original pane now uses the vault with no plaintext in memory');
+  const record = win.loadManifest().panes[p.id];
+  ok(record.via === 'vault' && record.conn_id === saveBody.conn_id, 'F5 uses this same card');
+  ok(!JSON.stringify(snapshotStorage(win)).includes('hunter2'), 'no plaintext left in either store');
+  win.openSignOutModal();
+  $(win, 'signOutInput').value = 'DELETE';
+  $(win, 'signOutInput').dispatchEvent(new win.Event('input', {bubbles: true}));
+  await win.confirmSignOut();
+  ok(!p.sid && !p.password && disconnectsFor(env, 'sid-vs1').length === 1,
+     'sign-out disconnects the newly saved pane exactly once');
   cleanup(env);
 });
 
@@ -4485,6 +4444,8 @@ test('vault save: failure surfaces toast, localStorage untouched, session lives'
   const toasts = win.document.querySelectorAll('#toastHost .toast');
   ok(toasts.length >= 1, 'a toast was raised for the save failure; count=' + toasts.length);
   ok(p.sid === 'sid-vs2', 'live session retained sid (connect not killed)');
+  ok(!p.conn_id && p.password === 'p' && win.loadManifest().panes[p.id].via === 'manual',
+     'failed save leaves the pane manual');
   cleanup(env);
 });
 
@@ -6774,6 +6735,26 @@ for (const refusal of [
     cleanup(env);
   });
 }
+
+test('input: ok false drops a possible partial write and its queued suffix', async () => {
+  const env = await mkTabEnv(TAB_PLAN()); const win = env.win;
+  const p = await tConnect(win, 'input.host');
+  const calls = [];
+  const st = inputServer(win, {reply: (n, b) => {
+    calls.push(b.data);
+    if (n !== 1) return null;
+    // The suffix is already queued when the partial-write reply arrives.
+    win.queueInput(p, 'suffix\r');
+    return {status: 200, body: {ok: false, alive: true}};
+  }});
+  win.queueInput(p, 'prefix ');
+  await until(() => calls.length && !p.inputInFlight);
+  ok(win.document.querySelector('#toastHost .toast'), 'the user sees an input warning');
+  win.queueInput(p, 'fresh');
+  await until(() => st.applied.endsWith('fresh') && !p.inputInFlight);
+  ok(calls.join('|') === 'prefix |fresh', 'no retry or detached suffix; new input still works');
+  cleanup(env);
+});
 
 test('input: a network error is not retried (the write may have landed)', async () => {
   const env = await mkEnv([{action: 'config', response: {restrict_hosts: false, connections: []}}]);
@@ -9163,7 +9144,7 @@ function installLayoutModel(win) {
   lay.schedule = () => {
     if (queued) return;
     queued = true;
-    setTimeout(() => { queued = false; try { lay.pump(); } catch (e) {} }, 0);
+    win.setTimeout(() => { queued = false; try { lay.pump(); } catch (e) {} }, 0);
   };
   lay.setBox = (cols, rows) => {
     lay.box = {cols, rows};
@@ -9280,7 +9261,8 @@ function needTabs(win) {
 
 async function tConnect(win, host, o) {
   o = o || {};
-  $(win, 'iH').value = host; $(win, 'iU').value = 'u'; $(win, 'iPw').value = 'pw-' + host;
+  $(win, 'iH').value = host; $(win, 'iU').value = o.user || 'u';
+  $(win, 'iPw').value = o.password || 'pw-' + host;
   $(win, 'iName').value = '';
   $(win, 'iPersistent').checked = !!o.persistent;
   win.doConnect();
@@ -9881,7 +9863,97 @@ test('tabs: tabs, their order, layouts and the active tab survive a reload', asy
   cleanup(env3);
 });
 
-test('tabs: a manifest saved by the previous version loads as one tab with its whole layout', async () => {
+test('tabs: two browser tabs with p1 restore only their own destination and credentials', async () => {
+  // Both pages were open before either connected. B writes the shared
+  // layout last. A reload sees B's localStorage but A's sessionStorage.
+  const a = await mkTabEnv(TAB_PLAN()), b = await mkTabEnv(TAB_PLAN());
+  const pa = await tConnect(a.win, 'a.host', {user: 'alice'});
+  const pb = await tConnect(b.win, 'b.host', {user: 'bob'});
+  ok(pa.id === 'p1' && pb.id === 'p1', 'both windows have p1');
+  const key = env => env.win.loadManifest().panes.p1.secret_id;
+  ok(key(a) && key(b) && key(a) !== key(b), 'the two p1 panes have distinct credential keys');
+  const first = snapshotStorage(a.win), last = snapshotStorage(b.win);
+  cleanup(a); cleanup(b);
+  for (const [tab, host, user] of [[first, 'a.host', 'alice'], [last, 'b.host', 'bob']]) {
+    const env = await mkTabEnv(TAB_PLAN(), {local: last.local, session: tab.session});
+    await until(() => paneList(env.win).some(p => p.sid));
+    const calls = env.log.filter(e => e.action === 'connect').map(e => e.body);
+    ok(calls.length === 1 && calls[0].host === host && calls[0].username === user &&
+       calls[0].password === 'pw-' + host, 'only the original credentials and target on reload of ' + host);
+    cleanup(env);
+  }
+});
+
+test('tabs: a changed host, port or login invalidates a bound password', async () => {
+  const page = await mkTabEnv(TAB_PLAN());
+  await tConnect(page.win, 'a.host', {user: 'alice'});
+  for (const change of [{host: 'b.host'}, {port: 2222}, {user: 'bob'}]) {
+    // Change the destination in both layouts, leaving the secret alone.
+    const snap = snapshotStorage(page.win);
+    for (const store of [snap.local, snap.session]) {
+      if (!store.websh_panes) continue;
+      const manifest = JSON.parse(store.websh_panes);
+      Object.assign(manifest.panes.p1, change);
+      store.websh_panes = JSON.stringify(manifest);
+    }
+    const env = await mkTabEnv(TAB_PLAN(), snap);
+    const field = Object.keys(change)[0];
+    const p = paneList(env.win)[0];
+    ok(p && p[field] === change[field], 'changed ' + field + ' reached the pane');
+    ok(p && !p.password && !env.log.some(e => e.action === 'connect'),
+       'no credential reused after changing ' + field);
+    cleanup(env);
+  }
+  cleanup(page);
+});
+
+test('tabs: a Prompt password is bound to the displayed destination across F5', async () => {
+  const plan = host => {
+    const rules = TAB_PLAN();
+    rules[0].response = {restrict_hosts: true, connections: [
+      {name: 'office', host, port: 2202, username: 'alice', kind: 'prompt'}]};
+    return rules;
+  };
+  const page = await mkTabEnv(plan('a.host'));
+  page.win.selectPromptConnection('office');
+  await tConnect(page.win, 'a.host', {user: 'alice'});
+  const snap = snapshotStorage(page.win);
+  const same = await mkTabEnv(plan('a.host'), snap);
+  for (const env of [page, same]) {
+    const calls = env.log.filter(e => e.action === 'connect').map(e => e.body);
+    const target = calls.length === 1 && calls[0].expected_target;
+    ok(target && target.host === 'a.host' && target.port === 2202 && target.username === 'alice' &&
+       calls[0].connection === 'office' && calls[0].password === 'pw-a.host',
+       'Prompt connect carries the original target for the server to verify');
+    cleanup(env);
+  }
+  const changed = await mkTabEnv(plan('b.host'), snap);
+  ok(paneList(changed.win).length === 1, 'keeps the pane after a profile change');
+  ok(!changed.log.some(e => e.action === 'connect'),
+     'a profile name now pointing at another host cannot receive the password');
+  cleanup(changed);
+});
+
+test('tabs: a v3 layout keeps both tabs without replaying unbound keys or passwords', async () => {
+  const pre = {local: {websh_panes: JSON.stringify({
+    version: 3, active: 1, tabs: ['p1', 'p2'].map(id => ({layout: {type: 'leaf', pane: id}, active: id})),
+    panes: {
+      p1: {via: 'manual', host: 'a.host', port: 22, user: 'alice', auth: 'pw'},
+      p2: {via: 'manual', host: 'b.host', port: 22, user: 'bob', auth: 'key'},
+    },
+  })}, session: {websh_panes_session: JSON.stringify({
+    p1: {password: 'fixture-a'}, p2: {key: 'fixture-b', key_pass: 'fixture-c'}})}};
+  const env = await mkTabEnv(TAB_PLAN(), pre); const win = env.win;
+  const ps = paneList(win);
+  ok(tabEls(win).length === 2 && ps.length === 2 && ps[0].host === 'a.host' && ps[1].host === 'b.host' &&
+     tabOfPane(ps[1]) === tabId(activeTab(win)), 'the second of two tabs stays active');
+  ok(ps.every(p => !p.password && !p.key && !p.keyPass), 'no unbound secret on either pane');
+  ok(!env.log.some(e => e.action === 'connect'),
+     'no unbound secret on the wire');
+  cleanup(env);
+});
+
+test('tabs: a v2 manifest loads as one tab with its whole layout but no unbound passwords', async () => {
   const rec = h => ({label: h, via: 'manual', host: h, port: 22, user: 'u', auth: 'pw',
                      persistent: false, slot_id: null, tmux_cmd: 'tmux', cols: 80, rows: 24});
   const pre = {local: {websh_panes: JSON.stringify({
@@ -9893,10 +9965,15 @@ test('tabs: a manifest saved by the previous version loads as one tab with its w
   })}, session: {websh_panes_session: JSON.stringify({
     p1: {password: 'pw1'}, p2: {password: 'pw2'}, p3: {password: 'pw3'}})}};
   const env = await mkTabEnv(TAB_PLAN(), pre); const win = env.win;
-  await until(() => paneList(win).filter(p => p.sid).length === 3, 2000);
-  const connects = env.log.filter(e => e.action === 'connect').map(e => e.body);
-  ok(connects.length === 3 && ['h1', 'h2', 'h3'].every(h => connects.some(cb => cb.host === h && cb.password === 'pw' + h.slice(1))),
-     'all three panes reconnect with their own passwords; got ' + JSON.stringify(connects.map(cb => cb.host + ':' + cb.password)));
+  await until(() => paneList(win).length === 3 && paneList(win).every(p => !p.connecting));
+  const checkMigration = env => {
+    const ps = paneList(env.win);
+    ok(ps.map(p => p.host).sort().join() === 'h1,h2,h3', 'three destinations preserved');
+    ok(ps.every(p => !p.password && !p.key), 'unbound secrets unavailable for reconnect');
+    ok(!env.log.some(e => e.action === 'connect'),
+       'no unbound password was submitted');
+  };
+  checkMigration(env);
   if (!needTabs(win)) { cleanup(env); return; }
   ok(tabEls(win).length === 1, 'loaded as ONE tab; got ' + tabEls(win).length);
   const t = tabEls(win)[0];
@@ -9906,17 +9983,13 @@ test('tabs: a manifest saved by the previous version loads as one tab with its w
   ok(!!root && !!root.querySelector('.split-h .split-v'), 'the nested split is kept');
   const sm = t && t.querySelector('.tab-split');
   ok(!!sm && markerSays(sm, 3), 'split marker says "3 panes"; got ' + (sm ? JSON.stringify(sm.title) : 'none'));
-  await sleep(50);
-  // And the next reload (new format now) still has everything.
+  // A second reload must not revive the discarded secrets.
   const snap = snapshotStorage(win);
   cleanup(env);
   const env2 = await mkTabEnv(TAB_PLAN(), snap); const w2 = env2.win;
-  await until(() => paneList(w2).filter(p => p.sid).length === 3, 2000);
-  ok(paneList(w2).length === 3 && tabEls(w2).length === 1, 'a second reload: still one tab with three panes; got ' +
-     tabEls(w2).length + ' tab(s), ' + paneList(w2).length + ' pane(s)');
-  const c2 = env2.log.filter(e => e.action === 'connect').map(e => e.body);
-  ok(['h1', 'h2', 'h3'].every(h => c2.some(cb => cb.host === h && cb.password === 'pw' + h.slice(1))),
-     'with the right passwords again');
+  await until(() => paneList(w2).length === 3 && paneList(w2).every(p => !p.connecting));
+  ok(paneList(w2).length === 3 && tabEls(w2).length === 1, 'a second reload: still one tab with three panes');
+  checkMigration(env2);
   cleanup(env2);
 });
 
@@ -10126,15 +10199,8 @@ test('tabs: a file dropped on a pane of a tab shown after a switch uploads into 
 test('tabs: closing a tab whose pane is still connecting leaves nothing behind', async () => {
   // A reload with two tabs; B's reconnect is slow. The user closes B
   // with its x before the connect answers.
-  const rec = h => ({label: 'u@' + h, via: 'manual', host: h, port: 22, user: 'u', auth: 'pw',
-                     persistent: false, slot_id: null, tmux_cmd: 'tmux', cols: 80, rows: 24});
-  const pre = {local: {websh_panes: JSON.stringify({version: 2,
-    layout: {type: 'leaf', pane: 'p1'}, panes: {p1: rec('a.host')}})},
-    session: {websh_panes_session: JSON.stringify({p1: {password: 'pw-a.host'}})}};
-  // Build a two-tab manifest through the product itself: first boot from v2,
-  // add a tab, then reload with B's connect slowed down.
-  const env0 = await mkTabEnv(TAB_PLAN(), pre); const w0 = env0.win;
-  await until(() => paneList(w0).some(p => p.sid), 2000);
+  const env0 = await mkTabEnv(TAB_PLAN()); const w0 = env0.win;
+  await tConnect(w0, 'a.host');
   if (!needTabs(w0)) { cleanup(env0); return; }
   const b0 = await tNewTab(w0, 'b.host');
   if (!b0) { ok(false, 'setup'); cleanup(env0); return; }
@@ -12388,13 +12454,8 @@ test('tabs keys (break): during a pane-bar drag Alt+N does nothing; the drop on 
 });
 
 test('tabs keys (break): Alt+W on a tab whose pane is still connecting after a reload', async () => {
-  const rec = h => ({label: 'u@' + h, via: 'manual', host: h, port: 22, user: 'u', auth: 'pw',
-                     persistent: false, slot_id: null, tmux_cmd: 'tmux', cols: 80, rows: 24});
-  const pre = {local: {websh_panes: JSON.stringify({version: 2,
-    layout: {type: 'leaf', pane: 'p1'}, panes: {p1: rec('a.host')}})},
-    session: {websh_panes_session: JSON.stringify({p1: {password: 'pw-a.host'}})}};
-  const env0 = await mkTabEnv(TAB_PLAN(), pre); const w0 = env0.win;
-  await until(() => paneList(w0).some(p => p.sid), 2000);
+  const env0 = await mkTabEnv(TAB_PLAN()); const w0 = env0.win;
+  await tConnect(w0, 'a.host');
   if (!needTabs(w0)) { cleanup(env0); return; }
   const b0 = await tNewTab(w0, 'b.host');
   if (!b0) { ok(false, 'setup'); cleanup(env0); return; }

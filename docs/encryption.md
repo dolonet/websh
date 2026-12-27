@@ -57,8 +57,11 @@ the ~50 ms it takes to type it into the SSH PTY.
    is unset).
 
 The credential file is created lazily on the first user save, with mode
-`0600`. Atomic-rename writes — no partial-write corruption window. Back
-it up alongside `websh.json` (FDE-encrypted host snapshots are fine);
+`0600`. Saving or deleting a card writes the full JSON to a temporary
+file, verifies its length and syncs it before an atomic rename. A short
+write resumes at the first unwritten byte. If the write stalls or fails,
+the request fails and the previous file and in-memory cache stay intact.
+Back it up alongside `websh.json` (FDE-encrypted host snapshots are fine);
 the blobs are useless without each user's browser-side key.
 
 ## Quick start (users)
@@ -134,16 +137,27 @@ memory until GC; the [hardened deployment](security.md) recipe is what
 closes that window in practice via `ptrace_scope` and
 `MemoryDenyWriteExecute`.
 
-**Refresh (F5) for a saved entry** — pane manifest stores `vault_id`
-and `conn_id` only, no plaintext. The browser invokes the same connect
-flow as a click.
+**Refresh (F5) for a saved entry** — after a successful save, the
+original session's pane switches to the saved card and drops its
+password, private key and passphrase from the pane and tab storage.
+The manifest stores `conn_id` and display hints. The browser reads the
+vault id and key from IndexedDB as it does on a card click. Sign-out
+disconnects these panes as well as panes opened from saved cards.
 
 **Refresh for a manual entry (no Save)** — pane plaintext lives in
 `sessionStorage`, which the browser keeps in process memory in normal
 use (Chromium and Firefox may persist a brief copy for crash recovery,
 wiped on graceful tab close; nothing lands in long-term profile
-backups). F5 restores. Closing the tab, opening a new tab, or
-restarting the browser loses it — re-enter on demand.
+backups). F5 uses this browser tab's layout and a random pane id,
+checking the profile name, host, port, username and login method
+before reusing a credential. For Prompt profiles the browser also
+checks the configured destination and sends the expected target for
+the server to check at connection time.
+
+A fresh tab with only the shared layout asks for credentials again.
+Browsers can copy session storage when duplicating a tab. Each copy
+then has its own layout and secrets. Older layouts still open, but
+unbound credentials, including those stored inline, require re-entry.
 
 ### On the `extractable` flag
 
@@ -174,10 +188,9 @@ storage; brief crash-recovery shadow during a live session."
 When the user opens a Prompt-style entry from `websh.json` (no
 operator-stored credentials; user types their own at connect time) and
 ticks "Save", the typed credential routes through the same vault flow.
-Only `{password, key, key_pass}` are encrypted; `host`, `port`, and
-`username` come from `websh.json` and are not duplicated into the
-blob. The card behaves as one-click from then on, exactly like a
-free-form save.
+Only `{password, key, key_pass}` are encrypted. The card stores the
+chosen destination and login alongside the blob. On reconnect the
+server applies the [authorized Prompt's current SSH policy](server-side-connections.md#restrict-mode).
 
 ## IDs and isolation
 
@@ -373,7 +386,7 @@ Three endpoints touch the vault. All are gated on
 |---|---|---|
 | `POST /api/save` | `{vault_id, conn_id, host, port, username, ssh_options?, iv, ct}` | Upsert blob into `vaults[vault_id][conn_id]`. |
 | `DELETE /api/save?vault_id=…&conn_id=…` | (query string) | Remove blob; reap empty vault. |
-| `POST /api/connect` *(saved variant)* | `{vault_id, conn_id, vault_key, cols, rows, persistent?, slot_id?, …}` | Decrypt in RAM, spawn ssh, best-effort scrub buffers. Host / port / username / ssh_options come from the stored record, **not** the body. |
+| `POST /api/connect` *(saved variant)* | `{vault_id, conn_id, vault_key, connection?, cols, rows, persistent?, slot_id?, …}` | Decrypt in RAM, spawn ssh, best-effort scrub buffers. The stored record determines the host, port and login. A [matching authorized Prompt](server-side-connections.md#restrict-mode) supplies its current SSH options in place of the card's. |
 
 `vault_key` is base64(32 bytes). The name is intentionally distinct
 from the existing `key` field on manual-mode `/api/connect` (which
@@ -388,9 +401,8 @@ imported successfully, `WEBSH_VAULT_ENABLE=1` is in the environment
 `websh.creds.json` schema version on disk is supported. The client
 hides the Save UI when this is `false`.
 
-Access-log hygiene: `iv`, `ct`, `vault_key` are never logged in full —
-lengths only. `vault_id` and `conn_id` are loggable as-is for
-correlation (they are not secrets).
+The server access log omits `iv`, `ct`, `vault_key`, their lengths,
+`vault_id` and `conn_id`. Omit query strings from proxy logs as well.
 
 ## File schema (`websh.creds.json`)
 
@@ -412,13 +424,10 @@ correlation (they are not secrets).
 }
 ```
 
-Connection metadata (`host`, `port`, `username`, `ssh_options?`) is
-**always stored alongside the blob**, not pulled from `websh.json` by
-some link key. Self-contained records are simpler and survive the
-operator deleting or renaming a `websh.json` connection without
-orphaning their users' saved entries (a deleted reference would
-otherwise leave a blob pointing at no host). Cost: ~50 extra bytes
-per record.
+Connection metadata (`host`, `port`, `username`, optional `ssh_options`)
+is stored alongside the blob. Renaming a profile leaves that destination
+intact. Whether the card can still connect and which SSH options apply
+depends on the [current policy](server-side-connections.md#restrict-mode).
 
 Standard base64 (RFC 4648, `+/=` alphabet) for both `iv` and `ct`.
 Server-managed: do not hand-edit. Mode `0600`, **atomic-rename writes
