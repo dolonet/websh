@@ -27,6 +27,10 @@ reached the PTY.** An explicit websh `busy`, `restarting` or
 reply after the command executed. Such a reply and a network error
 must never resend the batch; later keys still flow in order. A doubled
 command (`rm` then Enter, twice) is worse than a lost key.
+A reply with `ok: false` can follow a partial write, even on HTTP 200.
+Warn the user, discard the unconfirmed batch and its queued suffix
+for this session, then accept fresh typing. A suffix sent by itself
+can execute a different command. Guard: frontend `input: ok false…`.
 Guard: frontend `input: a generic HTTP ... after execution never
 repeats a command`, `input: an explicit before-write refusal ...`,
 `input: a network error is not retried`.
@@ -84,6 +88,12 @@ can exit successfully with an empty pane, while `'=session:'` resolves
 the intended pane. `send-keys -R` changes display/history and is too broad.
 Guard for cached-client compatibility: backend `test_mouse_reset.py`
 (private character PTYs and a real private tmux server).
+
+**I7. Acknowledging a batch means the entire batch reached the PTY.**
+A write can stop midway through a UTF-8 character. Continue from that
+byte offset. On failure report incomplete input and keep later keys
+away from the partial command. Guard: backend
+`TestInputReplyCarriesCursor.test_short_write_completes_only_the_remaining_utf8_bytes`.
 
 ## Output
 
@@ -261,7 +271,9 @@ and a quiet pane wakes the shared poll as soon as it prints. A missing
 or forbidden session affects only its own result; cancelling one batch
 cannot cancel another reader. A batch reply has a bounded raw output
 budget shared fairly by its panes; cursors advance only over delivered
-bytes. An ended or auth-failed session remains nonterminal until its
+bytes. Redistribute unused shares: one busy pane with 31 quiet
+neighbors receives all 512 KiB of retained output in one reply.
+An ended or auth-failed session remains nonterminal until its
 last retained byte is delivered, including a final append racing the
 response. Starting the next shared poll uses a microtask, never a
 browser timer that a hidden page can throttle to one second per reply.
@@ -306,10 +318,22 @@ tab keeps its output…`, `tabs: the dot shows the worst pane state…`;
 e2e `tabs`.
 
 **U3. A layout saved by an older version still loads.** The manifest
-is versioned (`PANES_VERSION`); version 2 (one layout, no tabs) loads
-as one tab holding that layout, and the panes keep their sessionStorage
-secrets. Guard: frontend `tabs: a manifest saved by the previous
-version loads as one tab…`.
+is versioned (`PANES_VERSION`). Version 2 loads as a single tab with
+its splits. Version 3 keeps its tabs and active tab. Both versions
+preserve destinations. Old inline or pane-number-only credentials
+have no verified destination and require re-entry. Two browser tabs
+can each have a p1, and the last tab to save the shared layout once
+sent the first tab's password to another host on F5.
+
+Reloading the same browser tab keeps its own layout and bound secrets
+even after splits, closing a middle pane or a save in another window.
+Only the original host, port, user, authentication method and profile
+may reuse them. A named Prompt also sends the displayed target for
+the server to check in case its definition changed during connect.
+Guards: frontend `tabs: a v2 manifest…`, `tabs: a v3 layout…`,
+`vault F5: legacy v2 manual…`, `tabs: two browser tabs…`,
+`tabs: a changed host…`, `tabs: a Prompt password…`,
+`F5 after splits…` and `manual pane F5 with gap…`.
 
 **U4. A lone pane has no bar, and the bar coming or going resizes
 the PTY once.** A tab with exactly one pane is `.tab-root.solo`: the
@@ -509,8 +533,17 @@ path that breaks out of the read loop early. Guard: backend
 `TestReapChild`.
 
 **S4. Output still in the PTY when a session stops is delivered** before
-the session is reported ended. Guard: backend
-`TestReadLoopDrainsOnStop`, `TestStreamEdges`.
+the session is reported ended. A reconnect after exit must deliver the
+last line before an SSE end or a terminal status. An empty primer can
+make the browser close early, or trigger a save after a failed login.
+If the last bytes arrive during a poll, keep the reader alive until
+its cursor catches up. Guard: backend `TestReadLoopDrainsOnStop`,
+`TestStreamEdges`, `TestLosslessReconnectHTTP`.
+
+**S5. The final output outlives the session slot.** A completed reader
+releases its PTY, key and quota so a new connection can start at once.
+An unsuccessful reader startup must also remove the key. Guards:
+backend `TestLosslessReconnectHTTP`, `TestFailedSpawnLeavesNothingBehind`.
 
 ## Security (see also `docs/security.md`)
 
@@ -519,10 +552,17 @@ ssh agent.** Guard: backend `TestBuildSshCommand` and the `ssh -G` tests
 next to it.
 
 **X2. A broken or unreadable `websh.json` fails closed**: the last good
-policy stays, never "no restrictions". Guard: backend `test_config.py`.
+policy stays, never "no restrictions". One malformed address, list
+member or rule invalidates the entire replacement. Missing keys have
+defaults, but an explicit null list is invalid. With
+`WEBSH_CONFIG_REQUIRED=1`, a missing file or unset path stops startup
+before binding. An optional file may still be absent on the first run.
+Guards: backend `TestConfigLoading` and `TestParseDeniedHosts`.
 
 **X3. An unreadable credentials file is never rewritten** from an empty
-in-memory store. Guard: backend `TestVaultLoad`, `TestVaultWrite`.
+in-memory store. Publish a replacement only after writing every byte.
+A short write followed by a full disk must preserve the previous file
+and cache. Guard: backend `TestVaultLoad`, `TestVaultWrite`.
 
 **X4. The stored password is typed only at ssh's own login prompt**,
 inside a short window; user input disarms it.
@@ -617,6 +657,30 @@ without dropping new typing for the current session. Closing a sealed stream can
 body quietly - no unhandled rejection in the page. The server runs the inner request through
 the same `_dispatch` with only path, headers, body and `wfile` swapped
 (`Handler._sealed`), so I1-I4 and O1-O9 hold through it unchanged.
+
+**X8. Saving a live pane makes it subject to sign-out.** Once the
+vault acknowledges Save, the originating session uses the saved card.
+Its pane and browser storage release the manual credentials, and F5
+uses the card. Otherwise signing out deletes the card yet leaves the
+original connection and password alive. A failed save keeps the manual
+session usable. Guards: frontend `vault save: doConnect with iSave…`,
+`vault save: failure…` and `sign out: live vault pane…`.
+
+**X9. A log or recording name never grants session access.** The
+session UUID authorizes API requests. Use one opaque 16-hex-digit label
+for the same session in access records, server messages and recording
+filenames, including errors containing a request URL. Other sessions
+have distinct labels. Guards: backend `TestAccessLogEmit`,
+`TestAccessLogDisconnectEvents`, `TestTransferAccessLog` and
+`TestSessionRecording`.
+
+**X10. A saved Prompt keeps the operator's current SSH policy.**
+Under `restrict_hosts`, use the authorized profile's host verification
+and route even for old cards or stale profile hints. A conflicting
+option on the card must not override that policy. On a named login,
+verify any `expected_target` against the effective host, port and user
+before spawning SSH. An older client can omit it. Guards: backend
+`TestApiConnectSaved`, `TestApiConnectSavedLegacyV1`, `TestPromptConnectHTTP`.
 
 ## Tests themselves
 

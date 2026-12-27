@@ -137,16 +137,27 @@ memory until GC; the [hardened deployment](security.md) recipe is what
 closes that window in practice via `ptrace_scope` and
 `MemoryDenyWriteExecute`.
 
-**Refresh (F5) for a saved entry** — pane manifest stores `vault_id`
-and `conn_id` only, no plaintext. The browser invokes the same connect
-flow as a click.
+**Refresh (F5) for a saved entry** — after a successful save, the
+original session's pane switches to the saved card and drops its
+password, private key and passphrase from the pane and tab storage.
+The manifest stores `conn_id` and display hints. The browser reads the
+vault id and key from IndexedDB as it does on a card click. Sign-out
+disconnects these panes as well as panes opened from saved cards.
 
 **Refresh for a manual entry (no Save)** — pane plaintext lives in
 `sessionStorage`, which the browser keeps in process memory in normal
 use (Chromium and Firefox may persist a brief copy for crash recovery,
 wiped on graceful tab close; nothing lands in long-term profile
-backups). F5 restores. Closing the tab, opening a new tab, or
-restarting the browser loses it — re-enter on demand.
+backups). F5 uses this browser tab's layout and a random pane id,
+checking the profile name, host, port, username and login method
+before reusing a credential. For Prompt profiles the browser also
+checks the configured destination and sends the expected target for
+the server to check at connection time.
+
+A fresh tab with only the shared layout asks for credentials again.
+Browsers can copy session storage when duplicating a tab. Each copy
+then has its own layout and secrets. Older layouts still open, but
+unbound credentials, including those stored inline, require re-entry.
 
 ### On the `extractable` flag
 

@@ -3314,7 +3314,7 @@ function _destroyPane(id, terminate) {
   // Drop any sessionStorage secrets first — the pane is going away,
   // and so should its plaintext SSH credentials. Vault panes have no
   // entry here; the call is a no-op for them.
-  _deletePaneSecret(id);
+  _deletePaneSecret(p.secretId);
   // Cancel active transfers
   if (p.upload) { p.upload.cancelled = true; closeUploadSession(p.upload); }
   if (p.download) { p.download.cancelled = true; if (p.download.abort) p.download.abort(); }
@@ -3443,8 +3443,8 @@ function stopKeepalive(p) {
 }
 
 // ── Pane secret storage (sessionStorage, manual/named panes) ────────
-// localStorage[websh_panes] persists layout + non-secret pane metadata
-// across browser restarts. SSH plaintext (passwords, key PEMs, key
+// sessionStorage[websh_panes] is this tab's layout. localStorage holds
+// a non-secret template for a fresh tab. SSH plaintext (passwords, key PEMs, key
 // passphrases) for manual or prompt-kind connections lives in
 // sessionStorage instead — it survives F5 within a tab but doesn't
 // land in long-term profile storage (browser-history sync, FDE
@@ -3454,29 +3454,48 @@ function stopKeepalive(p) {
 // don't use this map; their credentials live on the server.
 const SS_PANE_SECRETS_KEY = 'websh_panes_session';
 function _loadPaneSecrets() {
-  try { return JSON.parse(sessionStorage.getItem(storageKey(SS_PANE_SECRETS_KEY)) || '{}'); }
+  try { return JSON.parse(sessionStorage.getItem(storageKey(SS_PANE_SECRETS_KEY)) || '{}') || {}; }
   catch (e) { return {}; }
 }
 function _savePaneSecrets(map) {
   try { sessionStorage.setItem(storageKey(SS_PANE_SECRETS_KEY), JSON.stringify(map)); }
   catch (e) {}
 }
-function _setPaneSecret(uuid, secrets) {
-  // No-op if nothing to store — avoid creating empty rows that later
-  // F5 would re-read as "secrets exist but are empty."
-  if (!secrets || (!secrets.password && !secrets.key && !secrets.key_pass)) {
-    return _deletePaneSecret(uuid);
-  }
+// DOM ids restart at p1 in every tab and can change on each reload.
+// The random id follows the pane across moves and reloads. A matching
+// id alone is insufficient if the target or login method changed.
+function paneBinding(rec) {
+  return JSON.stringify([rec.connection || null, rec.host, rec.port, rec.user, rec.auth]);
+}
+function _setPaneSecret(p) {
+  if (p.conn_id || !(p.auth === 'key' ? p.key : p.password)) return;
+  if (!p.secretId) p.secretId = _generateBase32Id();
   let m = _loadPaneSecrets();
-  m[uuid] = secrets;
+  m[p.secretId] = {binding: paneBinding(p), password: p.password,
+                   key: p.key, key_pass: p.keyPass};
   _savePaneSecrets(m);
 }
-function _getPaneSecret(uuid) { return _loadPaneSecrets()[uuid] || null; }
+function _getPaneSecret(rec, secrets) {
+  let id = rec.secret_id;
+  if (!id || rec.conn_id || !/^[A-Z2-7]{26}$/.test(id)) return null;
+  let s = secrets[id];
+  if (!s || s.binding !== paneBinding(rec)) return null;
+  if (!(rec.auth === 'key' ? s.key : s.password)) return null;
+  return s;
+}
 function _deletePaneSecret(uuid) {
+  if (!uuid) return;
   let m = _loadPaneSecrets();
   if (!(uuid in m)) return;
   delete m[uuid];
   _savePaneSecrets(m);
+}
+function clearPaneCredentials(p) {
+  p.password = p.key = p.keyPass = '';
+  _deletePaneSecret(p.secretId);
+  p.secretId = null;
+  let input = p.el.querySelector('[data-reconnect-pw]');
+  if (input) input.value = '';
 }
 
 // ── Reconnect ────────────────────────────────────────────────────────
@@ -3490,8 +3509,10 @@ function _deletePaneSecret(uuid) {
 // fall back to "Reconnect" only (a multi-line key blob doesn't fit a bar
 // input; user opens a new pane to re-enter the key).
 function _needsReconnectPwInput(p, reason) {
-  if (!p || reason === 'no_vault_key') return false;
+  if (!p || reason === 'no_vault_key' || p.targetChanged) return false;
   if (p.conn_id) return false;             // vault-backed: different recovery
+  let profile = namedProfile(p);
+  if (profile && profile.kind === 'ready') return false;
   if (p.auth === 'key') return false;      // key auth: bar input too narrow
   if (p.password || p.key) return false;   // creds already in memory
   return !!(p.host || p.connection);
@@ -3509,6 +3530,10 @@ function showReconnectBar(p, reason) {
       msg.textContent = showInput ? 'Authentication failed — type password' : 'Authentication failed';
       msg.style.color = 'var(--dg)';
       bar.classList.add('sev-err');
+    } else if (p.targetChanged || reason === 'missing_key') {
+      msg.textContent = p.targetChanged ? PROFILE_CHANGED : KEY_REQUIRED;
+      msg.style.color = 'var(--wn)';
+      bar.classList.add('sev-warn');
     } else if (reason === 'no_vault_key') {
       // Distinct from auth-fail (creds rejected): the encryption key
       // that wraps this pane's saved creds is missing in this browser.
@@ -3530,9 +3555,14 @@ function showReconnectBar(p, reason) {
     pwInput.classList.toggle('h', !showInput);
     if (showInput) {
       pwInput.value = '';
-      // Auto-focus when the bar is revealing the input for the first
-      // time so the user can start typing immediately.
-      setTimeout(() => { try { pwInput.focus(); } catch(e){} }, 0);
+      // A rejected login needs the password in the split that failed.
+      // Ordinary restore prompts only focus the active pane. Recheck
+      // visibility on the next tick in case a tab or dialog opened.
+      setTimeout(() => {
+        if (panes[p.id] !== p || paneHidden(p) || bar.classList.contains('h') ||
+            pwInput.classList.contains('h') || document.querySelector('.ov:not(.h)')) return;
+        if (p.id === activeId || reason === 'auth_failed') pwInput.focus();
+      }, 0);
     }
   }
   // Nothing but the button left? Then it is the bare button (.bare);
@@ -3550,6 +3580,8 @@ function hideReconnectBar(p) {
 }
 function reconnectPane(id) {
   let p = panes[id]; if (!p || (!p.host && !p.connection)) return;
+  if (p.targetChanged) { showToast(PROFILE_CHANGED, 'warn'); return; }
+  if (p.needsKey) { showToast(KEY_REQUIRED, 'warn'); return; }
   let bar = p.el.querySelector('[data-reconnect]');
   let pwInput = bar && bar.querySelector('input[type=password]');
   // Inline password recovery: if the input is showing and the user
@@ -3558,6 +3590,7 @@ function reconnectPane(id) {
   if (pwInput && !pwInput.classList.contains('h')) {
     let typed = pwInput.value || '';
     if (!typed) { try { pwInput.focus(); } catch(e){} return; }
+    pwInput.value = '';
     hideReconnectBar(p);
     connectPane(p, {label: p.label, resume: p.persistent, password: typed});
     return;
@@ -3565,7 +3598,7 @@ function reconnectPane(id) {
   hideReconnectBar(p);
   connectPane(p, {label: p.label, resume: p.persistent});
 }
-// ── Session persistence (localStorage) ──────────────────────────────
+// ── Session persistence (per-tab layout and shared template) ────────
 // Persistent panes wrap their remote shell in tmux; on refresh we resume
 // by slot_id so the layout + running processes come back intact. Layout
 // tree is serialized from the DOM so we can rebuild splits verbatim.
@@ -3598,11 +3631,7 @@ function slotIdFor(user, host, port) {
 }
 
 function paneRecord(p) {
-  // Disk-safe per-pane record persisted into localStorage. Vault panes
-  // store conn_id + display-hint metadata, no key bytes — F5 restore
-  // re-derives vault_key from IDB. Manual and named panes still inline
-  // plaintext for backward compatibility (manual moves to
-  // sessionStorage in the next task).
+  // Disk-safe in both stores. Vault panes re-derive vault_key from IDB.
   if (!p.host && !p.connection && !p.conn_id) return null;
   let rec = {
     label:      p.label || '',
@@ -3624,17 +3653,10 @@ function paneRecord(p) {
     // authorization disambiguation hint; the server only honours it when it
     // matches the card's stored host:port (so it can't escalate).
     rec.connection = p.connection || null;
-  } else if (p.connection) {
-    rec.via = 'named';
-    rec.connection = p.connection;
-    rec.user = p.user || '';
-    rec.auth = p.auth || (p.key ? 'key' : 'pw');
-    // Plaintext lives in sessionStorage (_setPaneSecret on materialise,
-    // _getPaneSecret on restore). Only prompt-kind named connections
-    // need a password client-side anyway; ready-kind connections rely
-    // on websh.json server-side.
   } else {
-    rec.via = 'manual';
+    rec.via = p.connection ? 'named' : 'manual';
+    if (p.connection) rec.connection = p.connection;
+    if (p.secretId) rec.secret_id = p.secretId;
     rec.host = p.host;
     rec.port = p.port;
     rec.user = p.user;
@@ -3643,6 +3665,24 @@ function paneRecord(p) {
   }
   return rec;
 }
+
+function namedProfile(rec) {
+  let list = serverConfig && serverConfig.connections;
+  return rec.connection && list && list.find(c => c.name === rec.connection);
+}
+// The name alone can refer to a different machine after a config edit.
+// Check what we know here. expected_target lets the server also check
+// for changes between this page's /config and the actual /connect.
+function promptMatches(rec) {
+  let c = namedProfile(rec);
+  if (!c || c.kind !== 'prompt' || c.host !== rec.host ||
+      Number(c.port || 22) !== rec.port) return false;
+  if (c.username) return c.username === rec.user;
+  if (c.allowed_users && c.allowed_users.length) return c.allowed_users.includes(rec.user);
+  return !c.denied_users || !c.denied_users.includes(rec.user);
+}
+const PROFILE_CHANGED = 'Connection target changed. Reload and select the profile again.';
+const KEY_REQUIRED = 'Open a new pane to re-enter the private key.';
 
 function buildConnectBody(rec, termCols, termRows) {
   // Translate a pane record into the shape server.py /api/connect wants.
@@ -3678,7 +3718,12 @@ function buildConnectBody(rec, termCols, termRows) {
     cols: termCols || rec.cols || 80,
     rows: termRows || rec.rows || 24
   };
-  if (rec.connection) b.connection = rec.connection;
+  if (rec.connection) {
+    b.connection = rec.connection;
+    if (rec.password || rec.key) {
+      b.expected_target = {host: rec.host, port: rec.port, username: rec.user};
+    }
+  }
   else { b.host = rec.host; b.port = rec.port || 22; }
   if (rec.auth === 'key') {
     if (rec.key) b.key = rec.key;
@@ -3743,25 +3788,28 @@ function saveSessions() {
     active: activeIdx,
     panes: out
   };
-  try { localStorage.setItem(storageKey(PANES_KEY), JSON.stringify(manifest)); } catch(e) {}
+  let raw = JSON.stringify(manifest);
+  try { sessionStorage.setItem(storageKey(PANES_KEY), raw); } catch(e) {}
+  try { localStorage.setItem(storageKey(PANES_KEY), raw); } catch(e) {}
 }
 // A version-2 manifest (one layout) as a version-3 one: one tab.
 function _manifestV2toV3(m) {
   return {version: PANES_VERSION, tabs: m.layout ? [{layout: m.layout, active: null}] : [],
           active: 0, panes: m.panes};
 }
-function loadManifest() {
+function loadManifest(tabOnly) {
   // Load v3 directly; v2 as one tab; or migrate from the legacy v1
   // "websh_manifest" key.
   try {
-    let raw = localStorage.getItem(storageKey(PANES_KEY));
+    let raw = (tabOnly ? sessionStorage : localStorage).getItem(storageKey(PANES_KEY));
     if (raw) {
       let m = JSON.parse(raw);
       if (m && m.version === PANES_VERSION && Array.isArray(m.tabs)) return m;
       if (m && m.version === 2) return _manifestV2toV3(m);
     }
   } catch(e) {}
-  // Migrate v1 → v2, then drop the old key.
+  if (tabOnly) return null;
+  // Migrate v1 without copying inline credentials into the new manifest.
   try {
     let raw = localStorage.getItem(storageKey('websh_manifest'));
     if (!raw) return null;
@@ -3778,9 +3826,6 @@ function loadManifest() {
         user: b.username || '',
         connection: b.connection || null,
         auth: b.key ? 'key' : 'pw',
-        password: b.password || '',
-        key: b.key || '',
-        key_pass: '',
         persistent: !!s.persistent_requested,
         slot_id: s.slot_id || null,
         tmux_cmd: 'tmux',
@@ -3795,9 +3840,29 @@ function loadManifest() {
   } catch(e) { return null; }
 }
 function clearSavedSessions() {
+  try { sessionStorage.removeItem(storageKey(PANES_KEY)); } catch(e) {}
+  try { sessionStorage.removeItem(storageKey(SS_PANE_SECRETS_KEY)); } catch(e) {}
   try { localStorage.removeItem(storageKey(PANES_KEY)); } catch(e) {}
   try { localStorage.removeItem(storageKey('websh_manifest')); } catch(e) {}
   try { sessionStorage.removeItem('websh_sessions'); } catch(e) {}
+}
+
+// Keep manual and named panes when wiping the saved-card namespace.
+// Each tab owns its sessionStorage copy, including tabs notified by BC.
+function pruneVaultManifest(tabOnly) {
+  try {
+    let storage = tabOnly ? sessionStorage : localStorage;
+    let m = JSON.parse(storage.getItem(storageKey(PANES_KEY)));
+    if (!m || !m.panes) return;
+    let changed = false;
+    for (let [id, rec] of Object.entries(m.panes)) {
+      if (rec && (rec.via === 'vault' || rec.conn_id)) {
+        delete m.panes[id];
+        changed = true;
+      }
+    }
+    if (changed) storage.setItem(storageKey(PANES_KEY), JSON.stringify(m));
+  } catch (e) {}
 }
 
 // ── Export terminal ─────────────────────────────────────────────────
@@ -3907,7 +3972,18 @@ function commitPendingSave(p) {
     // success the entry (without __ephemeralSecrets) is added to the
     // saved-card list. Failure surfaces as a toast and does not touch
     // the list — the live session keeps running either way.
-    commitVaultSave(entry).then(() => {
+    let sid = p.sid, epoch = p.saveEpoch ?? _vaultSignOutEpoch;
+    commitVaultSave(entry, epoch).then(connId => {
+      // An interrupted save can resolve without committing a card. A
+      // completed save belongs to the session that requested it, even
+      // when the pane now holds another session at the same address.
+      if (!connId) return;
+      if (sid && panes[p.id] === p && p.sid === sid &&
+          epoch === _vaultSignOutEpoch && !p.conn_id && paneBinding(p) === paneBinding(entry)) {
+        p.conn_id = connId;
+        clearPaneCredentials(p);
+        saveSessions();
+      }
       // Best-effort UX hook for future Safari ITP / persist() prompt.
       if (typeof _onFirstVaultSave === 'function' && _vaultFirstSave) {
         _vaultFirstSave = false;
@@ -3930,7 +4006,7 @@ function commitPendingSave(p) {
   renderSaved();
 }
 
-async function commitVaultSave(entry) {
+async function commitVaultSave(entry, epoch = _vaultSignOutEpoch) {
   // A sign-out (local or from a sibling tab) between this save being
   // initiated in doConnect and now means we should NOT proceed: the
   // user wiped their vault, and silently letting encryptCredentials
@@ -3941,7 +4017,7 @@ async function commitVaultSave(entry) {
   // supersedes any past sign-out intent). We can't use a bare IDB
   // probe here because the first-ever save legitimately has empty
   // IDB. (Findings 1 + 4 in the PR-67 review.)
-  if (_vaultRecentlySignedOut) {
+  if (_vaultRecentlySignedOut || epoch !== _vaultSignOutEpoch) {
     // Best-effort scrub before the entry falls out of scope. Symmetric
     // to the post-encrypt + post-POST scrub paths below.
     let s = entry && entry.__ephemeralSecrets;
@@ -3965,13 +4041,7 @@ async function commitVaultSave(entry) {
   // replaced, the ciphertext we just built is bound to a namespace the
   // server can't decrypt — do NOT POST a server-side orphan blob the
   // server has no way to GC. (Finding 1 in the PR-67 review.)
-  let idbVaultIdAfter = null;
-  try { idbVaultIdAfter = await _idbGet(IDB_VAULT_ID_KEY); } catch (e) {}
-  // Belt-and-braces: also re-check the sign-out flag. The
-  // BroadcastChannel handler sets it synchronously, but in theory the
-  // wipe + new mint could have completed during the encrypt yield and
-  // left IDB matching our `vault_id`. The flag closes that window.
-  if (idbVaultIdAfter !== vault_id || _vaultRecentlySignedOut) {
+  if (!await vaultStillPresent(vault_id) || _vaultRecentlySignedOut || epoch !== _vaultSignOutEpoch) {
     invalidateVaultCache();
     // Best-effort scrub of the local plaintext copy — strings are
     // immutable in JS so this only nulls references, but at least the
@@ -4003,8 +4073,11 @@ async function commitVaultSave(entry) {
     // plaintext copy from the closure so it doesn't outlive the call.
     try { secrets.password = null; secrets.key = null; secrets.key_pass = null; } catch (e) {}
   }
-  if (resp && resp.error) {
-    throw new Error('save: ' + resp.error);
+  // /save returns 200 with a JSON object (currently {}). A missing
+  // error field alone cannot authorize dropping our only local copy.
+  if (!resp || typeof resp !== 'object' || Array.isArray(resp) ||
+      resp._status !== 200 || resp.error || resp.ok === false) {
+    throw new Error('save failed');
   }
   // Post-POST re-check: the api('save') round-trip yielded the event
   // loop a second time, and a sibling tab's signed_out broadcast may
@@ -4017,9 +4090,7 @@ async function commitVaultSave(entry) {
   // the local list is the one we can keep coherent). Symmetric to the
   // pre-encrypt + post-encrypt windows that already guard this.
   // (Original review item F4.)
-  let idbVaultIdAfterPOST = null;
-  try { idbVaultIdAfterPOST = await _idbGet(IDB_VAULT_ID_KEY); } catch (e) {}
-  if (idbVaultIdAfterPOST !== vault_id || _vaultRecentlySignedOut) {
+  if (!await vaultStillPresent(vault_id) || _vaultRecentlySignedOut || epoch !== _vaultSignOutEpoch) {
     invalidateVaultCache();
     // No secret scrubbing needed: the finally above already nulled
     // the closure refs, and entry.__ephemeralSecrets was deleted
@@ -4048,6 +4119,7 @@ async function commitVaultSave(entry) {
   // the network call (no fresh vault_id minted in a sign-out state).
   droppedConns.forEach(cid =>
     _bulkDeleteVaultEntry({conn_id: cid}).catch(() => {}));
+  return conn_id;
 }
 
 // ── Output transport ────────────────────────────────────────────────
@@ -5329,8 +5401,8 @@ function flushInput(p) {
   sendInputBatch(p, p.sid, d, 0, parts);
 }
 
-// A missing/invalid sealed reply is not proof of non-delivery. Its old
-// command suffix must not become a standalone command. A newer session
+// A partial PTY write or missing/invalid sealed reply may leave a
+// command prefix in the shell. Never send its suffix alone. A newer session
 // owns its own keys, so a late failure from the old one cannot drop them.
 function discardUnconfirmedInput(p, sid) {
   if (p.sid !== sid) return;
@@ -5390,6 +5462,20 @@ function sendInputBatch(p, sid, d, attempt, parts) {
       return;
     }
     noteServerCursor(p, r, sid);
+    // HTTP 200 only means websh answered. Even an older server's
+    // ok:false without a code can follow a partial write. Drop the
+    // pending suffix before release() can flush it, and never retry.
+    if (!settled && r && (r.code === 'input_incomplete' ||
+                          (r.ok === false && r._status === 200))) {
+      if (p.sid === sid) {
+        discardUnconfirmedInput(p, sid);
+        showToast('Input may have been delivered only in part. Queued keys were discarded. ' +
+                  'Check the terminal before typing again.', 'warn');
+      }
+      latDrop(p, lat);
+      release();
+      return;
+    }
     // Sealed and the channel could not be used: nothing was sent. Hold
     // the batch (see takeSealedHeld) instead of the quick resends below,
     // which an outage longer than a second would exhaust.
@@ -5719,6 +5805,24 @@ async function connectPane(p, opts) {
   updatePaneBadge(p);
 
   let rec = paneRecord(p);
+  let vaultEpoch = _vaultSignOutEpoch;
+  if (opts.needsCredentials || opts.targetChanged) {
+    p.connecting = false;
+    p.targetChanged = !!opts.targetChanged;
+    p.needsKey = p.auth === 'key';
+    showReconnectBar(p, p.needsKey ? 'missing_key' : '');
+    updatePaneBadge(p);
+    return;
+  }
+  if (!p.conn_id && p.connection && (p.password || p.key) && !promptMatches(rec)) {
+    p.connecting = false;
+    p.pendingSave = null;
+    p.targetChanged = true;
+    clearPaneCredentials(p);
+    surfaceConnectError(p, PROFILE_CHANGED);
+    updatePaneBadge(p);
+    return;
+  }
   if (rec && rec.via === 'vault') {
     // Use the non-minting variants. If IDB has been wiped between save
     // and now (Safari ITP eviction, user cleared site data, sign-out
@@ -5767,20 +5871,11 @@ async function connectPane(p, opts) {
     rec.key = p.key || '';
     rec.key_pass = p.keyPass || '';
   }
+  if (p.conn_id && vaultEpoch !== _vaultSignOutEpoch) return;
   let body = buildConnectBody(rec, p.term.cols, p.term.rows);
   if (opts.resume && p.slotId) body.resume_slot_id = p.slotId;
   // The size this PTY starts at (beginSessionIO, for a hidden pane).
   p._connectCols = body.cols; p._connectRows = body.rows;
-
-  if (body.vault_id) {
-    console.log('connectPane: vault conn_id=' + body.conn_id +
-                ' persistent=' + !!body.persistent);
-  } else {
-    console.log('connectPane: host=' + body.host + ' user=' + body.username +
-                ' persistent=' + !!body.persistent +
-                ' pw len=' + ((body.password || '').length) +
-                ' key len=' + ((body.key || '').length));
-  }
 
   api('connect', {body: body})
     .then(r => {
@@ -5789,14 +5884,21 @@ async function connectPane(p, opts) {
       // other async path guards on panes[p.id] === p; this one must too, or
       // it re-arms keepalive/output timers on a dead pane and — worse —
       // leaks the server PTY that connect just created. Reap the orphan.
-      if (panes[p.id] !== p) {
+      if (panes[p.id] !== p || (body.vault_id && vaultEpoch !== _vaultSignOutEpoch)) {
         if (r && r.session_id) {
           api('disconnect', {body: {session_id: r.session_id}}).catch(() => {});
         }
         return;
       }
-      console.log('connect result:', r);
       p.connecting = false;
+      if (r.code === 'target_changed') {
+        p.pendingSave = null;
+        p.targetChanged = true;
+        clearPaneCredentials(p);
+        surfaceConnectError(p, PROFILE_CHANGED);
+        updatePaneBadge(p);
+        return;
+      }
       if (r.error) { p.pendingSave = null; surfaceConnectError(p, r.error, 'error'); updatePaneBadge(p); return }
       if (r.auth_failed) {
         p.pendingSave = null;
@@ -5824,6 +5926,9 @@ async function connectPane(p, opts) {
         return;
       }
       p.sid = r.session_id;
+      // Remember credentials re-entered in the inline Reconnect bar
+      // only once the server accepted the connection.
+      if (opts.password || opts.key) _setPaneSecret(p);
       p.outCursor = 0;          // a new session's output starts at offset 0
       if (r.slot_id) p.slotId = r.slot_id;
       if (r.tmux_cmd) p.tmuxCmd = r.tmux_cmd;
@@ -5855,7 +5960,7 @@ async function connectPane(p, opts) {
       // Mirror the .then guard above: if the pane was destroyed while the
       // request was in flight, it failed so there is no session to reap —
       // just bail rather than flashing a global error for a closed pane.
-      if (panes[p.id] !== p) return;
+      if (panes[p.id] !== p || (body.vault_id && vaultEpoch !== _vaultSignOutEpoch)) return;
       p.connecting = false;
       surfaceConnectError(p, 'Connection failed: ' + e.message, 'error');
       updatePaneBadge(p);
@@ -6041,6 +6146,9 @@ function realConnect(opts, run) {
     cols: 80, rows: 24
   };
   opts.slotId = rec.slot_id;
+  if (!rec.conn_id && rec.connection && (rec.password || rec.key) && !promptMatches(rec)) {
+    return Promise.reject(new Error(PROFILE_CHANGED));
+  }
   let body = buildConnectBody(rec, 80, 24);
   return api('connect', {body: body}).then(r => {
     if (run.cancelled) {
@@ -6049,6 +6157,7 @@ function realConnect(opts, run) {
     }
     if (r && r.session_id) run.connectSid = r.session_id;
     if (r.auth_failed) throw { kind: 'auth_failed' };
+    if (r.code === 'target_changed') throw new Error(PROFILE_CHANGED);
     if (r.error) {
       if (/not allowed|not in the allowed list/i.test(r.error)) {
         throw { kind: 'policy_deny', msg: r.error };
@@ -6099,6 +6208,7 @@ function finalizeSuccess(opts, result, run) {
   p.user = opts.user || '';
   p.connection = opts.connection || null;
   p.auth = opts.auth || (opts.key ? 'key' : 'pw');
+  clearPaneCredentials(p);
   // Plaintext SSH credentials live on the pane only for manual /
   // prompt-named modes. We mirror them into sessionStorage so F5 within
   // the tab can restore without re-prompting; vault-backed panes carry
@@ -6107,15 +6217,7 @@ function finalizeSuccess(opts, result, run) {
   p.key = opts.key || '';
   p.keyPass = opts.keyPass || '';
   p.conn_id = opts.conn_id || null;
-  if (!p.conn_id) {
-    _setPaneSecret(p.id, {
-      password: p.password,
-      key: p.key,
-      key_pass: p.keyPass,
-    });
-  } else {
-    _deletePaneSecret(p.id);
-  }
+  _setPaneSecret(p);
   p.persistent = !!opts.persistent;
   p.slotId = result.slot_id || opts.slotId || null;
   p.tmuxCmd = result.tmux_cmd || opts.tmuxCmd || 'tmux';
@@ -6135,6 +6237,7 @@ function finalizeSuccess(opts, result, run) {
     entry.persistent = !!p.persistent;
     if (p.tmuxCmd && p.tmuxCmd !== 'tmux') entry.tmux_cmd = p.tmuxCmd;
     p.pendingSave = entry;
+    p.saveEpoch = opts.saveEpoch;
     scheduleSaveCommit(p);
   }
 
@@ -6417,6 +6520,10 @@ function _idbOpen() {
   return new Promise((resolve, reject) => {
     let req = indexedDB.open(IDB_NAME, 1);
     req.onupgradeneeded = () => req.result.createObjectStore(IDB_STORE);
+    req.onblocked = () => {
+      req.onsuccess = () => req.result.close();
+      reject(new Error('Vault database blocked'));
+    };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
   });
@@ -6431,13 +6538,36 @@ function _idbGet(key) {
   }));
 }
 
-function _idbPut(key, value) {
+// A simultaneous first save in a second tab may have installed the
+// vault id or key during our await. In that case use its value. The
+// read and conditional write must share one read/write transaction.
+function _idbPut(key, value, initializeAt) {
   return _idbOpen().then(db => new Promise((resolve, reject) => {
     let tx = db.transaction(IDB_STORE, 'readwrite');
-    tx.objectStore(IDB_STORE).put(value, _idbScopedKey(key));
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
+    let store = tx.objectStore(IDB_STORE);
+    let name = _idbScopedKey(key);
+    if (initializeAt === undefined) {
+      store.put(value, name);
+    } else {
+      let req = store.get(name);
+      req.onsuccess = () => {
+        if (initializeAt !== _vaultSignOutEpoch) { tx.abort(); return; }
+        if (req.result) value = req.result;
+        else store.put(value, name);
+      };
+    }
+    tx.oncomplete = () => resolve(value);
+    tx.onabort = tx.onerror = () => reject(tx.error || new Error('Vault update cancelled'));
   }));
+}
+
+// Sign-out removes the key before the id. Do not promote the live
+// pane if the id still exists but the key needed to reconnect is gone.
+async function vaultStillPresent(id) {
+  try {
+    let [current, key] = await Promise.all([_idbGet(IDB_VAULT_ID_KEY), _idbGet(IDB_K_KEY)]);
+    return current === id && !!key;
+  } catch (e) { return false; }
 }
 
 function _idbDelete(key) {
@@ -6486,18 +6616,21 @@ let _vaultFirstSave = false;  // set when ensureVaultId generates a new id
 
 async function ensureVaultId() {
   if (_vaultIdCache) return _vaultIdCache;
+  let epoch = _vaultSignOutEpoch;
   let id = await _idbGet(IDB_VAULT_ID_KEY);
   if (!id) {
-    id = _generateBase32Id();
-    await _idbPut(IDB_VAULT_ID_KEY, id);
-    _vaultFirstSave = true;
+    let candidate = _generateBase32Id();
+    id = await _idbPut(IDB_VAULT_ID_KEY, candidate, epoch);
+    _vaultFirstSave = id === candidate;
   }
+  if (epoch !== _vaultSignOutEpoch) throw new Error('Vault changed');
   _vaultIdCache = id;
   return id;
 }
 
 async function ensureVaultKey() {
   if (_vaultKeyCache) return _vaultKeyCache;
+  let epoch = _vaultSignOutEpoch;
   let key = await _idbGet(IDB_K_KEY);
   if (!key) {
     // extractable=true: required so exportRawVaultKey can return the
@@ -6509,8 +6642,9 @@ async function ensureVaultKey() {
       {name: 'AES-GCM', length: 256},
       true,
       ['encrypt', 'decrypt']);
-    await _idbPut(IDB_K_KEY, key);
+    key = await _idbPut(IDB_K_KEY, key, epoch);
   }
+  if (epoch !== _vaultSignOutEpoch) throw new Error('Vault changed');
   _vaultKeyCache = key;
   _idbHasKeyCache = true;  // K is present, sync-readable for renderSaved
   return key;
@@ -6604,7 +6738,9 @@ function vaultAad(vault_id, conn_id, dest) {
 }
 
 async function encryptCredentials(plaintext, conn_id, dest) {
+  let epoch = _vaultSignOutEpoch;
   let vault_id = await ensureVaultId();
+  if (epoch !== _vaultSignOutEpoch) throw new Error('Vault changed');
   let key = await ensureVaultKey();
   // GCM IV reuse under the same key is catastrophic; draw a fresh
   // 12-byte IV on every encrypt. See docs/encryption.md.
@@ -6678,6 +6814,9 @@ let _vaultBroadcastPagehideWired = false;
 // commitVaultSave consults it to bail if a sign-out raced the 2.5 s
 // stable-connection window. (Finding 4 in the PR-67 review.)
 let _vaultRecentlySignedOut = false;
+// A later explicit Save may clear the flag. Older pending attempts
+// must still observe the sign-out that happened in between.
+let _vaultSignOutEpoch = 0;
 function _initVaultBroadcast() {
   if (typeof BroadcastChannel === 'undefined') return;
   // Path-scope the channel name under isolate_storage. Otherwise a
@@ -6703,6 +6842,8 @@ function _initVaultBroadcast() {
         // so the in-flight connectPane / pollOutput on this tab can't
         // race ahead and mint a fresh K from empty IDB (Finding 3).
         _vaultRecentlySignedOut = true;
+        _vaultSignOutEpoch++;
+        pruneVaultManifest(true);
         _disconnectAllVaultPanesForNoKey();
         invalidateVaultCache();
         renderSaved();
@@ -6788,6 +6929,7 @@ function _disconnectVaultPaneForNoKey(p) {
 // confirmSignOut (this tab) and the BroadcastChannel signed_out
 // handler (sibling tab) so the same pane state is reached either way.
 function _disconnectAllVaultPanesForNoKey() {
+  if (currentConnectRun && currentConnectRun.opts.conn_id) dismissConnectStatus();
   Object.keys(panes).forEach(id => {
     let p = panes[id];
     if (p && p.conn_id) _disconnectVaultPaneForNoKey(p);
@@ -7107,6 +7249,7 @@ async function _bulkDeleteVaultEntry(c) {
 }
 
 async function connectSaved(c) {
+  let epoch = _vaultSignOutEpoch;
   hideErr();
   let label = c.name || (c.user + '@' + c.host);
   // New-shape rows carry a conn_id and use the saved-variant
@@ -7141,6 +7284,7 @@ async function connectSaved(c) {
                 'Try signing out and re-saving.', 'err');
       return;
     }
+    if (epoch !== _vaultSignOutEpoch) return;
     runConnect({
       label: label,
       vault_id: vault_id,
@@ -7312,7 +7456,7 @@ function doConnect() {
     persistent: wantPersistent,
     slotId: null,
     tmuxCmd: 'tmux',
-    saveEntry: saveEntry
+    saveEntry: saveEntry, saveEpoch: _vaultSignOutEpoch
   };
   if (authMode === 'pw') opts.password = password;
   else { opts.key = key; opts.keyPass = $('iKeyPw').value; }
@@ -8781,6 +8925,13 @@ function closeFb() {
   // list is about to be discarded, and a stale closure would otherwise
   // keep a detached row alive.
   _fbConfirm = null;
+  // Release the rows and their listeners before resetting selection,
+  // which would otherwise walk every hidden row. The pane's bounded
+  // prefetch cache has its own lifetime.
+  _fbEntries = null;
+  $('fbList').textContent = '';
+  $('fbList').removeAttribute('aria-busy');
+  $('fbSelActs').textContent = '';
   fbClearSel();
   _fbTrap.close();
   _fbId = null;
@@ -9485,7 +9636,7 @@ function fbSelected(kind) {
   return fbVisibleRows()
     .filter(r => _fbSel.has(r.dataset.name))
     .filter(r => !kind || (kind === 'f' ? !fbRowIsDir(r) : fbRowIsDir(r)))
-    .map(r => ({name: r.dataset.name, type: r.dataset.type, row: r,
+    .map(r => ({name: r.dataset.name, type: r.dataset.type,
                 path: (dir === '/' ? '' : dir) + '/' + r.dataset.name}));
 }
 
@@ -10203,6 +10354,7 @@ function closeSignOutModal() {
 }
 
 async function confirmSignOut() {
+  _vaultSignOutEpoch++;
   let confirm = $('signOutConfirm');
   let status = $('signOutStatus');
   if (confirm) confirm.disabled = true;
@@ -10234,31 +10386,8 @@ async function confirmSignOut() {
   try { await _idbDelete(IDB_VAULT_ID_KEY); } catch (e) {}
   saveSaved([]);
   try { sessionStorage.removeItem(storageKey(SS_PANE_SECRETS_KEY)); } catch (e) {}
-  // Filter vault entries out of the pane manifest in localStorage.
-  // Without this, an open vault-backed pane's record survives the wipe
-  // and the next F5 would hit connectPane's vault branch with no key
-  // → silently mint a fresh K (the original Finding 1 scenario). We
-  // filter rather than nuking the whole manifest so any non-vault
-  // panes (manual / named) the user had open still restore on F5.
-  try {
-    let raw = localStorage.getItem(storageKey(PANES_KEY));
-    if (raw) {
-      let m = JSON.parse(raw);
-      if (m && m.panes) {
-        let kept = {};
-        let dropped = false;
-        Object.keys(m.panes).forEach(k => {
-          let rec = m.panes[k];
-          if (rec && (rec.via === 'vault' || rec.conn_id)) { dropped = true; return; }
-          kept[k] = rec;
-        });
-        if (dropped) {
-          m.panes = kept;
-          localStorage.setItem(storageKey(PANES_KEY), JSON.stringify(m));
-        }
-      }
-    }
-  } catch (e) {}
+  pruneVaultManifest(false);
+  pruneVaultManifest(true);
   // Tear down any live vault-backed panes in this tab — they're now
   // running with a key that was just wiped from disk, so the next
   // disconnect/reconnect would silently re-mint a fresh K. Only fire
@@ -10629,11 +10758,12 @@ function doAutoConnect() {
 }
 
 // ── Session restore ─────────────────────────────────────────────────
-// Rebuild layout + reconnect every pane from the localStorage manifest.
-// Persistent panes attach via tmux (resume_slot_id); short-lived panes
-// just re-run a plain connect with the saved credentials.
+// Only this browser tab's own manifest can claim its manual secrets.
+// A fresh tab uses the shared layout as a template. Ready and vault
+// panes have their own credential sources, independent of this map.
 function tryRestoreSessions() {
-  let m = loadManifest();
+  let tabManifest = loadManifest(true);
+  let m = tabManifest || loadManifest();
   if (!m || !m.tabs || !m.tabs.length || !m.panes || !Object.keys(m.panes).length) return false;
 
   let restored = {};
@@ -10686,65 +10816,46 @@ function tryRestoreSessions() {
   if (!built.length) { removeAllTabs(); return false; }
   showTab((front || built[0]).id, {noSave: true});   // records are not filled yet
 
-  // Re-key every pane's sessionStorage secret from its old id to the id
-  // build() just minted (ids restart at p1 on every page load, and the
-  // next saveSessions() writes the manifest under the new ids; secrets
-  // left under the old ones would be unreachable on the next F5). Do it
-  // eagerly, so it survives a failed connect, and in TWO passes. build() mints ids in layout
-  // order, the manifest is walked in creation order, so old->new is a
-  // permutation (after splits, old p3 can become new p2 and old p2 new
-  // p3). Moving in place overwrote a secret that a later step had not
-  // read yet, and a pane reconnected with ANOTHER host's password - and
-  // every later F5 repeated it. Read them all first, then write.
-  let secretsByOld = {};
-  Object.keys(m.panes).forEach(oldId => { secretsByOld[oldId] = _getPaneSecret(oldId); });
-  Object.keys(m.panes).forEach(oldId => {
-    let p = restored[oldId];
-    if (p && secretsByOld[oldId] && oldId !== p.id) _deletePaneSecret(oldId);
-  });
-  Object.keys(m.panes).forEach(oldId => {
-    let p = restored[oldId];
-    if (p && secretsByOld[oldId] && oldId !== p.id) _setPaneSecret(p.id, secretsByOld[oldId]);
-  });
-
+  // One snapshot and one write even when the layout permuted p1, p2,
+  // ... . Unbound legacy rows and old inline secrets cannot prove the
+  // intended destination. Keep the layout, ask for credentials again.
+  let saved = tabManifest ? _loadPaneSecrets() : {};
+  let retained = {};
   let missingCreds = 0;
   Object.keys(m.panes).forEach(oldId => {
     let rec = m.panes[oldId];
     let p = restored[oldId];
     if (!p || !rec) return;
-    // `via` is set by paneRecord post-vault; legacy v2 records without
-    // via are treated as manual (their plaintext is in password/key
-    // inline, which connectPane consumes once and saveSessions will
-    // overwrite with the new shape on the next save).
-    // Plaintext for manual / prompt-named panes lives in sessionStorage
-    // (Task 7). Legacy v2 records carry password / key inline; we
-    // prefer sessionStorage when present, fall back to legacy fields,
-    // and finally surface a toast if both are empty for a non-vault
-    // pane that needs creds at connect time.
-    let secrets = secretsByOld[oldId];
-    let password = (secrets && secrets.password) || rec.password || '';
-    let key      = (secrets && secrets.key)      || rec.key      || '';
-    let keyPass  = (secrets && secrets.key_pass) || rec.key_pass || '';
-    let isVault  = !!rec.conn_id;
-    let isReady  = rec.via === 'named' && !password && !key;
-    // Manual mode (free-form host) needs credentials; prompt-named
-    // panes do too. Ready-kind named panes connect with no body creds
-    // (server has them in websh.json), so missing-cred toast doesn't
-    // apply to those — but we have no kind on the client, so treat
-    // empty named entries as "server provides" (`isReady` above).
-    if (!isVault && !isReady && !password && !key) {
-      missingCreds++;
+    let profile = namedProfile(rec);
+    let ready = profile && profile.kind === 'ready';
+    // Older named records omitted the host. They can still use a
+    // current Ready profile or request new credentials for a Prompt.
+    let changed = !rec.conn_id && rec.connection && (!profile ||
+      (rec.host && (rec.host !== profile.host || rec.port !== Number(profile.port || 22))) ||
+      (ready ? !!rec.secret_id : rec.host && !promptMatches(rec)));
+    let secrets = _getPaneSecret(rec, saved);
+    if (changed || ready) secrets = null;
+    if (secrets) {
+      p.secretId = rec.secret_id;
+      retained[p.secretId] = secrets;
     }
+    let missing = !rec.conn_id && !ready && !secrets && !changed;
+    if (missing) missingCreds++;
     connectPane(p, {
-      label: rec.label, host: rec.host, port: rec.port, user: rec.user,
-      connection: rec.connection, auth: rec.auth,
-      password: password, key: key, keyPass: keyPass,
+      label: rec.label, host: rec.host || (profile && profile.host),
+      port: rec.port || (profile && Number(profile.port)), user: rec.user,
+      connection: rec.connection, auth: rec.auth || (rec.key ? 'key' : 'pw'),
+      password: secrets && secrets.password, key: secrets && secrets.key,
+      keyPass: secrets && secrets.key_pass, needsCredentials: missing, targetChanged: changed,
       conn_id: rec.conn_id,
       persistent: rec.persistent, slotId: rec.slot_id,
       tmuxCmd: rec.tmux_cmd || 'tmux',
       resume: !!rec.persistent
     });
   });
+  _savePaneSecrets(retained);
+  // Persist the cleaned layout even when no session could reconnect.
+  saveSessions();
   if (missingCreds > 0) {
     showToast(missingCreds + ' pane' + (missingCreds === 1 ? ' was' : 's were') +
               ' restored without saved credentials. Open the login form to re-enter.',
