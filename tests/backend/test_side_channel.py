@@ -771,9 +771,8 @@ class TestFinalizeUpload(unittest.TestCase):
         return s
 
     def test_non_persistent_returns_signal(self):
-        # Caller relies on the literal "non-persistent" string to know
-        # it should fall back to the foreground-mv path. Test guards
-        # the exact return value so a typo doesn't break that contract.
+        # A request without an explicit destination or home flag keeps
+        # the legacy result. The HTTP handler recognizes this literal.
         s = self._fake_session(persistent=False)
         ok, msg = s.finalize_upload("tmp", "final.txt")
         self.assertFalse(ok)
@@ -1248,9 +1247,9 @@ class TestUploadFinalizeHTTPDispatch(LiveServerCase):
                     server.sessions.pop(sid, None)
 
     def test_finalize_non_persistent_returns_200_with_flag(self):
-        # The client uses non_persistent: true to know it should fall
-        # back to its foreground-mv path. This must NOT be a 502 — the
-        # client treats 502 as a hard failure.
+        # Legacy servers signal that they could not place the staged
+        # file. The client can name it in the home folder and leave the
+        # terminal untouched. A 502 would make the outcome ambiguous.
         sid = str(uuid.uuid4())
         class FakeSession:
             persistent = False
@@ -2497,7 +2496,7 @@ class TestUploadRenameCollision(unittest.TestCase):
     from the original name, not strip a "(...)" suffix — which mangled real
     names containing parentheses (report(final) -> report(1))."""
 
-    # The exact fixed loop emitted by finalize_upload / makeUploadMvCmd.
+    # The exact fixed loop emitted by finalize_upload.
     _LOOP = ('cd "$1"; f="$2"; '
              'o="$f"; n=1; while [ -e "$f" ]; do f="$o($n)"; n=$((n+1)); done; '
              'printf %s "$f"')

@@ -696,6 +696,8 @@ class TestTransferAccessLog(LiveServerCase):
         header = "OK\t{}\n".format(len(payload)).encode()
         fake_proc = unittest.mock.MagicMock()
         fake_proc.stdout = _pipe_stdout(header, payload)
+        fake_proc.returncode = 0
+        fake_proc.wait.return_value = fake_proc.returncode
         fake_session = unittest.mock.MagicMock()
         fake_session._host = "h.example"
         fake_session.download_file.return_value = (fake_proc, None)

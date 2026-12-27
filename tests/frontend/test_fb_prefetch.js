@@ -40,7 +40,14 @@ async function fixture(fn){
   hover();w.showFileBrowser(p.id);await Promise.resolve();await Promise.resolve();
   ok(requests.length===1,'opening reuses the in-flight hover listing');
   pending.shift().resolve(reply(listing('/one')));ok(await paint('/one'),'resolved prefetch paints the matching directory');
-  w.closeFb();w.showFileBrowser(p.id);ok(await paint('/one'),'fresh successful listing opens immediately');
+  const list=w.document.getElementById('fbList'),acts=w.document.getElementById('fbSelActs');
+  const row=list.querySelector('[data-name="file"]');
+  row.querySelector('.fb-ck').click();
+  ok(acts.childElementCount>0,'selected file exposes actions before close');
+  w.closeFb();
+  ok(!row.isConnected&&!list.childElementCount&&!acts.childElementCount,'close releases rows and selection actions');
+  w.showFileBrowser(p.id);ok(await paint('/one'),'fresh successful listing opens immediately');
+  ok(!!list.querySelector('[data-name="file"]'),'reopen rebuilds rows from the cached listing');
   ok(requests.length===1,'fresh reopen sends no duplicate listing');
   w.closeFb();cwd(p,'/two');w.showFileBrowser(p.id);ok(await until(()=>pending.length===1,1000),'changed cwd requests a new listing');
   ok(!w.document.querySelector('#fbList [data-name="file"]'),'changed cwd never exposes cached destructive rows');
@@ -143,7 +150,7 @@ async function fixture(fn){
   if(mutation==='upload'){
    // The transfer completing while the panel is closed must invalidate
    // its retained result too; no foreground reload exists to hide a bug.
-   w.closeFb();srv.files['synthetic-tmp']=new Uint8Array([1]);p.upload={destDir:'/one',currentTmp:'synthetic-tmp',currentFile:'uploaded',staged:[],placed:[]};await w.finalizeUploadedFile(p);w.finishUpload(p,true);w.showFileBrowser(p.id);
+   w.closeFb();srv.files['synthetic-tmp']=new Uint8Array([1]);p.upload={sid:p.sid,destDir:'/one',currentTmp:'synthetic-tmp',currentFile:'uploaded',staged:[],placed:[]};await w.finalizeUploadedFile(p);w.finishUpload(p,true);w.showFileBrowser(p.id);
   }
   const fresh=await until(()=>pending.length===1,1000);
   ok(fresh,mutation+' invalidates the successful listing');if(!fresh)return;

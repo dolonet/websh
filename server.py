@@ -40,7 +40,7 @@ API endpoints:
     POST /api/resize      — resize terminal
     POST /api/disconnect  — close session
     POST /api/upload      — stream a file body to $HOME/<path> on remote
-    POST /api/upload_finalize — mv an uploaded tmp into pane cwd (persistent)
+    POST /api/upload_finalize — place a staged upload in a directory, $HOME or tmux cwd
     POST /api/upload_cancel — remove a partial/staged upload tmp
     POST /api/tmux_options — push tmux options live into a persistent session
     GET  /api/tmux_capture — capture full tmux pane buffer (persistent only)
@@ -1178,7 +1178,7 @@ def input_lat_flush():
 _rate_limits = {}  # IP -> list of timestamps
 _rate_lock = Lock()
 
-_side_channel_rate_limits = {}  # IP -> list of timestamps
+_side_channel_rate_limits = {}  # IP or (IP, reserve name) -> timestamps
 _side_channel_rate_lock = Lock()
 
 
@@ -2049,6 +2049,8 @@ def config_public():
         # An upload piece may also come as {"b64": ...} JSON (the client's
         # fallback when binary POSTs are blocked on the user's machine).
         "upload_text": True,
+        # Download completion and byte count after the remote cat exits.
+        "download_framed": True,
         # A page can share one waiting output request across any number
         # of panes instead of exhausting HTTP/1.x's per-origin sockets.
         "output_batch": True,
@@ -3839,26 +3841,17 @@ class SSHSession(object):
             return False, "client sent fewer bytes than Content-Length"
         return True, ""
 
-    def finalize_upload(self, tmp_name, final_name, dest_dir=None):
+    def finalize_upload(self, tmp_name, final_name, dest_dir=None, *, home=False):
         """Move $HOME/<tmp_name> into a directory on the remote host
         with auto-increment-on-conflict — without typing into the
         foreground PTY.
 
-        dest_dir is an absolute remote path (the directory the file
-        browser is showing) — validated by the caller. Without one the
-        destination is the foreground tmux pane's cwd, read from tmux's
-        own `#{pane_current_path}`, which is the cross-platform way to
-        learn it without /proc introspection; that path is
-        persistent-only and returns (False, 'non-persistent') for other
-        sessions so the caller can fall back to a client-side foreground
-        mv (which has its own alt-screen guard for vim/less/htop).
-
-        An explicit dest_dir needs no tmux — only the ControlMaster
-        side-channel every session has — so uploads aimed at a chosen
-        directory are keystroke-free for non-persistent panes too.
+        A validated absolute dest_dir or home=True works on any pane.
+        With neither, resolve the foreground pane's current directory
+        through tmux, retaining the non-persistent reply for old clients.
 
         Returns (ok, final_path_or_error)."""
-        if dest_dir is None and (not self.persistent or not self.slot_id):
+        if not home and dest_dir is None and (not self.persistent or not self.slot_id):
             return False, "non-persistent"
         if not self._mux_ready():
             return False, "control socket not ready"
@@ -3868,21 +3861,23 @@ class SSHSession(object):
         # decoded values land in shell vars and never touch the parser.
         b_tmp = base64.b64encode(tmp_name.encode("utf-8")).decode("ascii")
         b_final = base64.b64encode(final_name.encode("utf-8")).decode("ascii")
-        target = "websh-" + (self.slot_id or "")
 
-        if dest_dir is not None:
+        if home:
+            cwd_expr = 'cwd="$HOME"; '
+        elif dest_dir is not None:
             # The caller named the directory: decode it into $cwd the same
             # way as every other name, so a directory with spaces, quotes
             # or a newline in it is never parsed as shell syntax.
             b_dir = base64.b64encode(dest_dir.encode("utf-8")).decode("ascii")
             cwd_expr = _sh_b64('c', b_dir) + '; cwd="$c"; '
         else:
+            target = "websh-" + self.slot_id
             cwd_expr = ('cwd=$(' + self.tmux_cmd + ' display -p -t ' + target +
                         ' "#{pane_current_path}" 2>/dev/null); '
                         '[ -n "$cwd" ] || cwd="$HOME"; ')
 
         # One ssh roundtrip via ControlMaster:
-        #   1. resolve the destination directory (named, or the pane's)
+        #   1. resolve the destination directory (named, home or tmux)
         #   2. fall back to $HOME if tmux didn't tell us
         #   3. cd there
         #   4. find a non-colliding final name with the same ext-aware
@@ -5401,15 +5396,24 @@ class Handler(BaseHTTPRequestHandler):
             return None
         return session
 
-    def _side_channel_throttled(self):
+    def _side_channel_throttled(self, reserve=None):
         """Apply the per-IP side-channel rate limit. Returns True (and has
         already written a 429) when the caller should stop. Each
         side-channel endpoint spawns an ssh subprocess and pins a worker,
         so this caps the amplification an unbounded loop could cause."""
-        if not _check_side_channel_rate_limit(self._client_ip()):
-            self._json({"error": "rate_limited", "code": "rate_limited"}, 429)
-            return True
-        return False
+        ip = self._client_ip()
+        if _check_side_channel_rate_limit(ip):
+            return False
+        # The last piece (or an unrelated ls behind the same NAT) can
+        # spend the last token. Keep a bounded allowance for placement
+        # and a separate one for cleanup, pruned by the same window.
+        if reserve and _rate_limit_take(
+                _side_channel_rate_limits, _side_channel_rate_lock,
+                (ip, reserve), min(24, SIDE_CHANNEL_RATE_MAX),
+                SIDE_CHANNEL_RATE_WINDOW):
+            return False
+        self._json({"error": "rate_limited", "code": "rate_limited"}, 429)
+        return True
 
     # ── Vault save / delete ─────────────────────────────────────────
 
@@ -6750,22 +6754,13 @@ class Handler(BaseHTTPRequestHandler):
         self._json(reply)
 
     def _upload_finalize(self):
-        """POST /api/upload_finalize — for persistent sessions, move
-        an already-uploaded $HOME/<tmp> file into the foreground tmux
-        pane's cwd via the ControlMaster side-channel. Side-channel
-        only, no foreground keystrokes — safe regardless of what app
-        is in front (vim/less/htop/TUI). Returns the final absolute
-        path on success, or `non-persistent` so the client knows to
-        fall back to its own foreground-mv path.
+        """POST /api/upload_finalize — place $HOME/<tmp> through the
+        ControlMaster side channel, without touching terminal input.
+        The browser supplies dir for a selected folder, home=true for
+        a short-lived pane, or neither for the tmux pane's cwd.
 
-        With an explicit `dir` (an absolute remote path — the directory
-        the file browser is showing) the file lands there instead, and
-        the move works for non-persistent sessions too: naming the
-        destination removes the only thing tmux was needed for. It grants
-        no new access — the same user could `mv` there from the shell.
-
-        Body: { session_id, tmp, final, dir? }."""
-        if self._side_channel_throttled():
+        Body: { session_id, tmp, final, dir?, home? }."""
+        if self._side_channel_throttled("upload_finalize"):
             return
         body = self._json_body()
         if body is None:
@@ -6774,6 +6769,7 @@ class Handler(BaseHTTPRequestHandler):
         tmp = body.get("tmp", "")
         final = body.get("final", "")
         dest_dir = body.get("dir", None)
+        home = body.get("home", False)
         # Order pinned by the dispatch tests: sid shape, then tmp/final
         # validation, then registry existence.
         if not self._valid_sid(sid):
@@ -6781,7 +6777,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         # tmp uses the same rules as the upload path. final is a basename
         # — no slashes, no traversal, no NUL — because finalize_upload
-        # cd's into the pane cwd and does `mv -- "$HOME/$t" "./$f"`.
+        # cd's into the destination and does `mv -- "$HOME/$t" "./$f"`.
         if _bad_rel_path(tmp):
             self._json({"error": "invalid tmp"}, 400)
             return
@@ -6789,16 +6785,22 @@ class Handler(BaseHTTPRequestHandler):
                 or "/" in final or "\x00" in final or final in ("..", ".")):
             self._json({"error": "invalid final"}, 400)
             return
-        # Same rules as rm/mkdir/mv: absolute, no NUL, not bare "/"-padding.
+        # An absolute directory, including the root, with no NUL.
         # A non-string (or a relative path) is a client bug, not a request
         # to fall back to the pane's cwd - reject it rather than guess.
         if dest_dir is not None and self._bad_dest_dir(dest_dir):
             self._json({"error": "invalid dir"}, 400)
             return
+        if not isinstance(home, bool) or (home and "dir" in body):
+            self._json({"error": "invalid home"}, 400)
+            return
         session = self._require_session(sid)
         if session is None:
             return
-        ok, msg = session.finalize_upload(tmp, final, dest_dir)
+        if home:
+            ok, msg = session.finalize_upload(tmp, final, home=True)
+        else:
+            ok, msg = session.finalize_upload(tmp, final, dest_dir)
         if not ok:
             # `non-persistent` is an expected, non-error outcome —
             # surface it with 200 so the client can branch cleanly
@@ -6827,7 +6829,7 @@ class Handler(BaseHTTPRequestHandler):
         editor). Idempotent.
 
         Body: { session_id, tmp }."""
-        if self._side_channel_throttled():
+        if self._side_channel_throttled("upload_cancel"):
             return
         body = self._json_body()
         if body is None:
@@ -7023,7 +7025,7 @@ class Handler(BaseHTTPRequestHandler):
         self._json({"ok": True})
 
     def _download(self):
-        """GET /api/download?session_id=<sid>&path=<path>
+        """GET /api/download?session_id=<sid>&path=<path>[&framed=1]
         Stream a file via ControlMaster (binary, no base64)."""
         if self._side_channel_throttled():
             return
@@ -7057,7 +7059,9 @@ class Handler(BaseHTTPRequestHandler):
                 if not _wait_fd(out_fd, TRANSFER_IDLE_TIMEOUT):
                     raise TimeoutError("download header timeout")
                 c = os.read(out_fd, 1)
-                if not c or c == b"\n":
+                if not c:
+                    raise ValueError("incomplete download header")
+                if c == b"\n":
                     break
                 header_line += c
                 if len(header_line) > 4096:
@@ -7082,92 +7086,78 @@ class Handler(BaseHTTPRequestHandler):
 
         filename = path.rsplit("/", 1)[-1] or "download"
         safe_name = urllib.parse.quote(filename, safe="")
-        content_length = None
-        if len(parts) > 1:
-            sz_str = parts[1].strip().lstrip("-")
-            if sz_str.isdigit():
-                sz = int(parts[1].strip())
-                if sz >= 0:
-                    content_length = sz
-
-        # Hard cap: refuse files above MAX_DOWNLOAD_SIZE before sending
-        # any HTTP response headers, so the browser doesn't try to
-        # accumulate a multi-GB Blob into memory.
-        if content_length is not None and content_length > MAX_DOWNLOAD_SIZE:
+        if len(parts) != 2 or not re.fullmatch(r"-1|[0-9]{1,20}", parts[1]):
+            _kill_reap(proc)
+            self._json({"error": "invalid download header"}, 502)
+            return
+        size = int(parts[1])
+        content_length = size if size >= 0 else None
+        if size > MAX_DOWNLOAD_SIZE or size >= (1 << 64) - 1:
             _kill_reap(proc)
             self._json({"error": "file too large"}, 413)
             return
 
-        self.send_response(200)
-        self.send_header("Content-Type", "application/octet-stream")
-        self.send_header(
-            "Content-Disposition",
-            "attachment; filename*=UTF-8''" + safe_name,
-        )
-        if content_length is not None:
-            self.send_header("Content-Length", str(content_length))
-        self.send_header("Cache-Control", "no-cache")
-        self.end_headers()
-
+        # A plain EOF, even at the expected byte count, cannot tell a
+        # clean remote exit from a failed cat/ssh. Opt-in clients require
+        # an explicit end record after wait(). Keep raw GET for cached
+        # clients. The record lengths exclude their own framing bytes.
+        framed = params.get("framed") == ["1"]
+        sent = 0
         result = "ok"
+
+        def write(data):
+            if self.wfile.write(data) != len(data):
+                raise OSError("short download write")
+            self.wfile.flush()
+
         try:
-            BUF = 256 * 1024
-            sent = 0
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-websh-download-v1"
+                             if framed else "application/octet-stream")
+            self.send_header("Content-Disposition",
+                             "attachment; filename*=UTF-8''" + safe_name)
+            if not framed and content_length is not None:
+                self.send_header("Content-Length", str(content_length))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            if framed:
+                # All ones denotes unknown size, including procfs files.
+                write(struct.pack("!Q", size if size >= 0 else (1 << 64) - 1))
             while True:
                 if not _wait_fd(out_fd, TRANSFER_IDLE_TIMEOUT):
-                    _log("WARN", "download stalled {}s, aborting sid={} "
-                         "path={}".format(TRANSFER_IDLE_TIMEOUT, _audit_id(sid), path))
                     result = "timeout"
-                    proc.kill()
                     break
-                chunk = os.read(out_fd, BUF)
+                chunk = os.read(out_fd, 256 * 1024)
                 if not chunk:
                     break
-                if content_length is not None and sent + len(chunk) > content_length:
-                    # The file grew after stat. Bytes past the declared
-                    # Content-Length would corrupt the HTTP stream (the
-                    # client reads them as the next response); send what
-                    # was announced and stop.
-                    chunk = chunk[:content_length - sent]
-                    self.wfile.write(chunk)
-                    self.wfile.flush()
-                    sent += len(chunk)
-                    proc.kill()
-                    break
-                sent += len(chunk)
-                # Hard ceiling on bytes actually streamed. The upfront 413
-                # only fires when stat reported a size; when stat failed
-                # (header was "OK\t-1") content_length is None and that
-                # check is skipped, and a file that grows after stat (a log
-                # being appended, /dev/zero, a fifo) can stream forever and
-                # pin this worker. Abort once we cross the cap regardless of
-                # whether the size was known — the client gets a truncated
-                # download, which is the right outcome for an over-cap file.
-                if sent > MAX_DOWNLOAD_SIZE:
-                    _log("WARN", "download exceeded MAX_DOWNLOAD_SIZE, "
-                         "aborting sid={} path={}".format(_audit_id(sid), path))
+                if sent + len(chunk) > MAX_DOWNLOAD_SIZE:
                     result = "over_cap"
-                    proc.kill()
+                if content_length is not None and sent + len(chunk) > content_length:
+                    # File grew after stat. Never overrun a raw HTTP
+                    # Content-Length or certify a truncated prefix.
+                    if result == "ok":
+                        result = "partial"
+                    chunk = chunk[:content_length - sent]
+                if chunk and sent + len(chunk) <= MAX_DOWNLOAD_SIZE:
+                    write(struct.pack("!I", len(chunk)) + chunk if framed else chunk)
+                    sent += len(chunk)
+                    session.last_activity = time.time()
+                if result != "ok":
                     break
-                self.wfile.write(chunk)
-                self.wfile.flush()
-                # Multi-GB downloads can outlast SESSION_TIMEOUT; without
-                # this stamp the cleanup loop would close the master
-                # mid-stream and the side-channel ssh would die with it.
-                session.last_activity = time.time()
-            # A known size that we did not reach means the remote cut the
-            # stream short (or the client left mid-way): not an "ok".
-            if result == "ok" and content_length is not None \
-                    and sent < content_length:
-                result = "partial"
+            if result == "ok":
+                if content_length is not None and sent != content_length:
+                    result = "partial"
+                elif proc.wait(timeout=5) != 0:
+                    result = "ssh_error"
+                elif framed:
+                    write(struct.pack("!IQ", 0, sent))
+        except subprocess.TimeoutExpired:
+            result = "timeout"
         except Exception:
-            # Client went away mid-stream (BrokenPipe) or the pipe died.
-            result = "client_gone" if result == "ok" else result
+            result = "client_gone"
         finally:
             proc.stdout.close()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
+            if result != "ok":
                 _kill_reap(proc)
         session.last_activity = time.time()
         # Audit the transfer so bulk exfiltration through a logged-in

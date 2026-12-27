@@ -284,6 +284,35 @@ frontend `test_output_batch.js` (browser timers frozen);
 e2e `connections` on HTTP/1.1, plain and sealed, with EventSource
 available and unavailable.
 
+**O11. A complete download has a confirmed end.** The server finishes a
+framed reply only after the remote process succeeds and the expected
+size, when known, matches the bytes sent. A failed remote read can end
+cleanly at the HTTP layer, even at the expected byte count. Both plain
+and sealed clients check the reply type, framing, counts and exact end
+before offering a file. Legacy raw responses require the advertised
+length to match. Without a length the user gets an explicit warning,
+including for a bulk download.
+Guards include backend `test_transfer_integrity.py` and frontend
+`test_download.js`.
+
+**O12. An upload belongs to the session that accepted the first piece.**
+A reconnect stops the queue. Cleanup goes to the original session.
+Placement and cleanup have separate bounded allowances after pieces
+use up the ordinary request quota. An explicit refusal before dispatch
+can be retried. When a move may already have run, never repeat it or
+delete the staging file. Show both possible locations and the reason
+for uncertainty.
+
+Uploads never send keystrokes to the terminal. Even with an empty
+input queue and a normal screen, Enter could execute a half-typed
+command or submit text to a running program. Resolve the selected
+folder, tmux pane directory or remote home folder over the side
+channel. If an old server cannot place a short-lived pane's upload,
+show the temporary path in the home folder and leave the file there.
+Guards include backend `test_transfer_integrity.py`, frontend
+`test_upload_placement.js` and `unconfirmed move identifies both possible
+locations and explains why`.
+
 ## Layout and tabs
 
 **U1. A pane in a hidden tab is never fitted to its hidden box.**
@@ -507,6 +536,9 @@ panes, at most one speculative listing is in flight, with typed input taking
 priority. Background failures do not change the UI or
 show errors. Session, directory and mutation changes invalidate it. Cached
 rows must never supply another host's destructive targets or block typing.
+Closing the browser releases the listing DOM and selection actions.
+Reopening a fresh cached directory rebuilds its rows without another
+request.
 Intentional cancellation of a sealed `GET ls` returns `AbortError` without
 invalidating the shared channel. This exception requires an actually aborted
 caller signal. Uncancelled corrupt replies still fail closed; an aborted
