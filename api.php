@@ -304,21 +304,30 @@ function body_error($status, $message) {
 // Match server.py's knob order and SEALED_MAX_BODY. A sealed frame
 // can hold an upload piece even with a small control-body limit.
 // Plain uploads (including text pieces) stream via proxy_upload.
-function json_body($sealed) {
+function json_body($ch, $sealed) {
     global $WEBSH_CONFIG;
     $n = getenv('WEBSH_MAX_BODY_SIZE');
     if ($n === false) $n = getenv('MAX_BODY_SIZE');
-    if ($n === false && @is_file($WEBSH_CONFIG)) {
-        $config = json_decode((string) @file_get_contents($WEBSH_CONFIG), true);
-        $n = $config['server']['MAX_BODY_SIZE'] ?? null;
+    if ($n === false) {
+        $n = null;
+        if (@is_file($WEBSH_CONFIG)) {
+            $config = json_decode((string) @file_get_contents($WEBSH_CONFIG), true);
+            $n = $config['server']['MAX_BODY_SIZE'] ?? null;
+        }
     }
     $default = 8 * 1024 * 1024;
-    $valid = is_int($n) || (is_string($n) && preg_match('/^[+-]?[0-9]+$/D', trim($n)));
-    $limit = $valid ? max(0, (int) $n) : $default;
+    if (is_int($n) || is_float($n) || is_bool($n)) {
+        $limit = (int) $n;
+    } elseif (is_string($n) && preg_match('/^[+-]?[0-9]+(?:_[0-9]+)*$/D', trim($n))) {
+        $limit = intval(str_replace('_', '', trim($n)));
+    } else {
+        $limit = $default;
+    }
     // Leave room for base64 expansion and the extra byte on 32-bit PHP.
     $limit = min($limit, intdiv(PHP_INT_MAX, 4) - 65536);
     if ($sealed) $limit = intdiv((max($limit, $default) + 65536) * 4, 3) + 1024;
 
+    if ($limit < 0) body_error(413, 'request body too large');
     $size = $_SERVER['CONTENT_LENGTH'] ?? null;
     if ($size !== null) {
         if (!preg_match('/^[0-9]+$/D', (string) $size)) body_error(400, 'invalid Content-Length');
@@ -326,12 +335,25 @@ function json_body($sealed) {
         $limit = (int) $size;
     }
     // A missing or dishonest Content-Length must not bypass the limit.
-    $body = @file_get_contents('php://input', false, null, 0, $limit + 1);
-    if ($body === false) body_error(400, 'cannot read request body');
-    if (strlen($body) > $limit) body_error(413, 'request body too large');
-    if ($size !== null && strlen($body) !== (int) $size) {
+    // Keep small requests in memory, and spool larger ones to a temporary
+    // file. Do not start the backend or forward a prefix on a short write.
+    $input = @fopen('php://input', 'rb');
+    $body = @fopen('php://temp/maxmemory:65536', 'w+b');
+    if (!$input || !$body) body_error(500, 'cannot buffer request body');
+    $count = @stream_copy_to_stream($input, $body, $limit + 1);
+    if ($count === false || ($count <= $limit && !feof($input))) {
+        body_error(500, 'cannot buffer request body');
+    }
+    fclose($input);
+    if ($count > $limit) body_error(413, 'request body too large');
+    if ($size !== null && $count !== (int) $size) {
         body_error(400, 'client sent fewer bytes than Content-Length');
     }
+    if (!rewind($body)) body_error(500, 'cannot rewind request body');
+    curl_setopt($ch, CURLOPT_CUSTOMREQUEST, 'POST');
+    curl_setopt($ch, CURLOPT_UPLOAD, true);
+    curl_setopt($ch, CURLOPT_INFILE, $body);
+    curl_setopt($ch, CURLOPT_INFILESIZE, $count);
     return $body;
 }
 
@@ -350,9 +372,10 @@ function proxy_pass($url) {
     }
     $ch = backend_curl($url);
     $extra = array();
+    $in = null;
     if ($method === 'POST') {
-        curl_setopt($ch, CURLOPT_POST, true);
-        curl_setopt($ch, CURLOPT_POSTFIELDS, json_body(false));
+        $in = json_body($ch, false);
+        $extra[] = 'Expect:';
         $extra[] = 'Content-Type: application/json';
         $timeout = 30;
     } elseif ($method === 'DELETE') {
@@ -365,7 +388,7 @@ function proxy_pass($url) {
     curl_setopt($ch, CURLOPT_HTTPHEADER, backend_headers($extra));
     curl_setopt($ch, CURLOPT_TIMEOUT, $timeout);
     curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 5);
-    $resp = backend_exec($ch);
+    $resp = backend_exec($ch, $in);
     $code = curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
     $err  = curl_error($ch);
     release_curl($ch);
@@ -605,8 +628,7 @@ function proxy_sealed($url) {
 
     $sent_headers = false;
     $ch = backend_curl($url);
-    curl_setopt($ch, CURLOPT_POST, true);
-    curl_setopt($ch, CURLOPT_POSTFIELDS, json_body(true));
+    $in = json_body($ch, true);
     curl_setopt($ch, CURLOPT_RETURNTRANSFER, false);
     curl_setopt($ch, CURLOPT_HEADER, false);
     curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 5);
@@ -640,7 +662,7 @@ function proxy_sealed($url) {
         if (connection_aborted()) return 0;
         return strlen($data);
     });
-    $ok = backend_exec($ch);
+    $ok = backend_exec($ch, $in);
     $err = curl_error($ch);
     release_curl($ch);
     if (!$sent_headers) {

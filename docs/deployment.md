@@ -79,9 +79,11 @@ read. The limit in bytes comes from `WEBSH_MAX_BODY_SIZE`, then
 by default). Sealed requests have extra room for base64 and upload
 pieces, matching Python. Plain uploads stream separately, including
 the text fallback. Set request limits at the web server and in PHP
-too. They may buffer a body before the script runs. Leave room in
-PHP's memory limit for the body and curl's copy. If you run Python
-separately, keep the limits in sync and restart it after changes.
+too. They may buffer a body before the script runs. The proxy uses a
+temporary stream for the checked JSON body and passes it directly to
+curl. Requests above 64 KiB need writable PHP temporary storage with
+enough space for concurrent requests. If you run Python separately,
+keep the limits in sync and restart it after changes.
 For installations that require the config file, set
 `WEBSH_CONFIG_REQUIRED=1` in PHP's environment. The proxy passes
 that setting to the backend it starts.

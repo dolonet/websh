@@ -673,6 +673,11 @@ HTTP/2), `sealedurl` (safe against a deployment), and any scenario with
 `tabstress` there caught the lock badge squeezing the tab strip below
 one tab's width at 560 px).
 
+**PHP proxy.** Spool large control and sealed requests before
+forwarding them. The digest checks in `tests/php/smoke.sh` verify
+complete bodies larger than the PHP heap and enforce the configured
+limit even without a declared length.
+
 How the code holds X7: every API call goes through one of three
 boundaries - `apiFetch` (fetch), `openEventSource` (the output stream),
 `newApiXhr` (upload pieces) - which decide plain or sealed per call

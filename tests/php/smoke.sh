@@ -77,7 +77,7 @@ PHP_PORT=$(free_port)
 # holds, and the echo asserts below would fail loudly otherwise.
 # output_buffering=0: a production php.ini buffers 4 KiB, which would
 # let a stray notice slip out without breaking the status code.
-WEBSH_SOCKET=$STUB_SOCK php -d display_errors=1 -d error_reporting=-1 \
+WEBSH_MAX_BODY_SIZE=6291456 WEBSH_SOCKET=$STUB_SOCK php -d memory_limit=5M -d display_errors=1 -d error_reporting=-1 \
   -d output_buffering=0 -S 127.0.0.1:$PHP_PORT -t . >/dev/null 2>&1 &
 PHP_PID=$!
 
@@ -95,6 +95,46 @@ json_ok() {
   printf '%s' "$2" | python3 -c 'import json,sys; json.load(sys.stdin)' 2>/dev/null \
     || fail "$1: response is not clean JSON" "$2"
 }
+
+# Allow a control body larger than PHP's heap. The proxy must forward all
+# bytes via the spool, including on the separate sealed route. The stub
+# returns a digest so neither response needs a second large allocation.
+python3 - "$PHP_PORT" <<'PY_LIMIT'
+import hashlib
+import http.client
+import json
+import sys
+
+limit = 6 * 1024 * 1024
+for action, length, expected in (('input', limit, 200), ('input', limit + 1, 413),
+                                 ('sealed', limit + 4, 200)):
+    for chunked in (False, True):
+        conn = http.client.HTTPConnection("127.0.0.1", int(sys.argv[1]), timeout=15)
+        payload = b'{"f":"' + b'x' * (length - 8) + b'"}'
+        body = iter((payload[:65535], payload[65535:])) if chunked else payload
+        route = '/api.php?action=' + action + '&digest=1'
+        conn.request('POST', route, body=body, headers={'Content-Type': 'application/json'},
+                     encode_chunked=chunked)
+        response = conn.getresponse()
+        raw = response.read()
+        conn.close()
+        assert response.status == expected, (action, length, chunked, response.status, raw[:200])
+        if expected == 200:
+            assert json.loads(raw) == {"method": "POST", "path": "/api/" + action, "size": length,
+                                       "sha256": hashlib.sha256(payload).hexdigest()}
+
+PY_LIMIT
+
+# The sealed limit includes envelope overhead. Exercise oversized length
+# metadata in a private SAPI simulation; the request carries zero bytes.
+code=$(WEBSH_SOCKET="$STUB_SOCK" WEBSH_MAX_BODY_SIZE=4096 php -r '
+    $_SERVER["REQUEST_METHOD"] = "POST";
+    $_GET["action"] = "sealed";
+    $_SERVER["CONTENT_LENGTH"] = strval(intdiv((8 * 1024 * 1024 + 65536) * 4, 3) + 1025);
+    register_shutdown_function(function () { fwrite(STDERR, strval(http_response_code())); });
+    require "api.php";
+' 2>&1 >"$WORK/sealed-limit.json")
+[ "$code" = 413 ] || fail "oversized sealed declaration" "$code"
 
 # 1. Count only requests made after readiness. One explicit ping should be
 # the only one through the normal, upload, download and stream paths.
