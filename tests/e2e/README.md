@@ -14,6 +14,7 @@ and on the network, and unit tests passed while they were live.
 | Scenario | What it proves |
 |---|---|
 | `fileprefetchh1` | four real SSH panes over HTTP/1.1, held background and foreground directory responses, then a closed dialog: input reaches the proxy once and executes in the real shell while listing gates remain held; requires the isolated SSH fixture below |
+| `releasefaults` | a short PTY write, competing uploads, a dropped placement reply, an incomplete download and a session change during a download queue. Requires isolated SSH |
 | `fileperf` | private directories up to 2500 entries: exact row counts and bounded first/repeated loading; hovering Download preloads an unopened directory known through OSC 7 and its first open reuses that result; requires the isolated SSH fixture below |
 | `filepath` | real clipboard receives the current committed directory, including root; manual input is ignored; copy button stays accessible left of breadcrumbs at 1200/560/360 px |
 | `connectform` | real selection drags from Host/Username across both card edges keep the form and values; clipboard editing, browser tab switches, context menus and background output preserve it; deliberate backdrop click, Escape and Cancel still dismiss; initial form remains non-dismissible |
