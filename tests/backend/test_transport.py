@@ -3381,6 +3381,40 @@ class TestInputReplyCarriesCursor(unittest.TestCase):
                 self.assertEqual(bytes(written), expected)
                 self.assertEqual(os.read(r, 1024), expected)
 
+    def test_resize_during_stalled_paste(self):
+        import fcntl
+        import struct
+        import termios
+        from concurrent.futures import ThreadPoolExecutor
+
+        master, slave = os.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        session = server.SSHSession.__new__(server.SSHSession)
+        session.alive, session.master_fd = True, master
+        session._record = lambda *args: None
+        entered, resume = threading.Event(), threading.Event()
+        write = os.write
+
+        def stalled(fd, data):
+            if fd == master:
+                entered.set()
+                if not resume.wait(6):
+                    raise AssertionError('writer never released')
+            return write(fd, data)
+
+        with unittest.mock.patch.object(os, 'write', stalled), ThreadPoolExecutor(max_workers=2) as pool:
+            writer = pool.submit(session.write, b'paste')
+            try:
+                self.assertTrue(entered.wait(2))
+                resize = pool.submit(session.resize, 123, 42)
+                resize.result(timeout=2)
+                result = fcntl.ioctl(slave, termios.TIOCGWINSZ, bytes(8))
+                self.assertEqual(struct.unpack('HHHH', result)[:2], (42, 123))
+            finally:
+                resume.set()
+            self.assertTrue(writer.result(timeout=2))
+
     def test_cursor_is_the_output_end(self):
         class S(object):
             alive = True
@@ -3416,6 +3450,8 @@ class TestReadLoopDrainsOnStop(unittest.TestCase):
         self.addCleanup(os.close, slave)
         high = fcntl.fcntl(master, fcntl.F_DUPFD, 1024)
         self.addCleanup(os.close, high)
+        self.assertFalse(server._wait_fd(high, 0))
+        self.assertTrue(server._wait_fd(high, 1, write=True))
         os.write(slave, b"ready")
         self.assertTrue(server._wait_fd(high, 1))
         self.assertEqual(os.read(high, 5), b"ready")

@@ -6750,6 +6750,25 @@ test('input: ok false drops a possible partial write and its queued suffix', asy
   cleanup(env);
 });
 
+test('input: a lost acknowledgement for a large paste reports uncertain delivery', async () => {
+  const env = await mkEnv([{action: 'config', response: {connections: []}}]);
+  const {win} = env;
+  try {
+    win.eval('INPUT_STALL_MS = 1');
+    const p = win.createPane(win.document.getElementById('panes'));
+    p.sid = 'slow-reply';
+    const st = inputServer(win, {delay: () => 1, reply: () => 'hang'});
+    const messages = [];
+    win.showErr = message => messages.push(message);
+    win.queueInput(p, 'x'.repeat(2048));
+    await until(() => messages.length, 1000);
+    const text = messages.join(' ');
+    ok(messages.length === 1 && /check|verify|inspect/i.test(text), 'asks user to inspect the terminal');
+    ok(!/not delivered|paste it again/i.test(text), 'does not claim non-delivery or direct the user to resend');
+    ok(st.calls === 1, 'one request for the paste');
+  } finally { cleanup(env); }
+});
+
 test('input: a network error is not retried (the write may have landed)', async () => {
   const env = await mkEnv([{action: 'config', response: {restrict_hosts: false, connections: []}}]);
   const win = env.win;

@@ -5444,7 +5444,7 @@ function sendInputBatch(p, sid, d, attempt, parts) {
     }
     if (ctl) { try { ctl.abort(); } catch (e) {} }
     latDrop(p, lat);
-    if (!sent && d.length > 1024) showErr('A paste of ' + Math.round(d.length / 1024) + ' KB was not delivered (no answer from the server) - paste it again.');
+    if (!sent && d.length > 1024) showErr('A paste of ' + Math.round(d.length / 1024) + ' KB has an unknown delivery status. Check the terminal before entering more.');
     release();
     kickOutput(p);
   }, stallMs);

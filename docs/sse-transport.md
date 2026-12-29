@@ -135,7 +135,11 @@ cursor (`kickOutput`), so nothing is lost or printed twice:
   clock (sleep/freeze) restart every pane's channel.
 
 Long-poll requests are aborted after 25 s (the server answers within
-10), an unanswered `/api/input` after 10 s.
+10), an unanswered `/api/input` after 10 s plus a second per 20,000
+UTF-16 code units. The server stops a stalled PTY write after 5 s.
+An advancing write has a total budget of 8 s plus a second per 64 KiB.
+On timeout a paste might have reached the terminal in part or in full.
+Check the terminal before entering more.
 
 ### Input
 

@@ -2395,6 +2395,7 @@ class SSHSession(object):
     # swallowing OSError/ValueError from a stale fd via broad try/except.
     master_fd = -1
     _write_lock = Lock()  # fallback for a session created without __init__
+    _resize_lock = Lock()
     _nonblocking = False
     # Input latency (see "Input latency" above): the samples since the
     # last input_lat line, and when the oldest input not yet followed by
@@ -2413,6 +2414,7 @@ class SSHSession(object):
         self.client_ip = client_ip
         self.master_fd = -1
         self._write_lock = Lock()
+        self._resize_lock = Lock()
         self.pid = None
         self.output_buf = bytearray()
         # Replay log: the retained tail of ALL output (never drained by
@@ -3350,8 +3352,9 @@ class SSHSession(object):
                 os.set_blocking(fd, False)
                 self._nonblocking = True
             remaining = memoryview(data)
+            stall = time.monotonic() + PTY_WRITE_TIMEOUT
             while remaining:
-                wait = deadline - time.monotonic()
+                wait = min(deadline, stall) - time.monotonic()
                 if wait <= 0 or not self.alive:
                     raise TimeoutError("PTY write interrupted")
                 try:
@@ -3364,6 +3367,7 @@ class SSHSession(object):
                 if n <= 0:
                     raise OSError("PTY write made no progress")
                 remaining = remaining[n:]
+                stall = time.monotonic() + PTY_WRITE_TIMEOUT
             return True
         except OSError:
             # Keep draining output but never append a later batch to
@@ -3373,7 +3377,10 @@ class SSHSession(object):
 
     def write(self, data):
         """Send a complete input batch to SSH before acknowledging it."""
-        deadline = time.monotonic() + PTY_WRITE_TIMEOUT
+        # Allow a progressing paste to outlast the stall timeout. The
+        # browser grants 10 s plus 1 s per 20,000 UTF-16 code units.
+        # Even three UTF-8 bytes per unit fit within that overall limit.
+        deadline = time.monotonic() + 8.0 + len(data) / 65536
         if not self._write_lock.acquire(timeout=PTY_WRITE_TIMEOUT):
             return False
         try:
@@ -3457,7 +3464,10 @@ class SSHSession(object):
     def resize(self, cols, rows):
         self.last_activity = time.time()
         self._record("r", "%dx%d" % (cols, rows))
-        self._set_winsize(cols, rows)
+        # Pin the fd through ioctl without waiting behind a long paste.
+        # Only close() needs to exclude both operations at once.
+        with self._resize_lock:
+            self._set_winsize(cols, rows)
 
     # ── Persistent tmux (terminate / capture / push options) ────────
 
@@ -4329,7 +4339,7 @@ class SSHSession(object):
         self._signal()
         # Never close a descriptor still in use by a writer. Setting
         # alive=False above also wakes a blocked writer at its next poll.
-        with self._write_lock:
+        with self._write_lock, self._resize_lock:
             fd = self.master_fd
             # Reset the sentinel BEFORE the syscall so any concurrent
             # method that reads master_fd under the gap (close racing
