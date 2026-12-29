@@ -720,6 +720,18 @@ verify any `expected_target` against the effective host, port and user
 before spawning SSH. An older client can omit it. Guards: backend
 `TestApiConnectSaved`, `TestApiConnectSavedLegacyV1`, `TestPromptConnectHTTP`.
 
+**X11. A saved host key cannot silently change.** The first successful
+verified connection saves its key. The user can require confirmation on
+first use and must approve any replacement. A cancelled dialog, failed
+connection, stale tab or server rollback must leave the accepted identity
+intact. Concurrent windows accepting the same key can both connect.
+Profiles keep their OpenSSH route and trust settings. A permissive
+profile still needs the browser check. A trusted host CA can cover
+a nonstandard port. Without a CA, negotiate an allowed plain key or
+report that none is permitted. Guards include backend
+`TestPinnedProfile`, frontend `test_host_key.js` and browser
+`hostkeytrust` with a private SSH server and a disposable CA.
+
 ## Tests themselves
 
 **T1. A green run means `failed: 0`.** A frontend run that dies prints

@@ -762,6 +762,13 @@
     <div class="opt-hint">How many lines of output to keep above the screen. More lines = longer history to scroll through.</div>
     <div class="opt-section-hd">Network</div>
     <div class="opt-row">
+      <label for="optConfirmSshHostKey">Confirm first SSH host key</label>
+      <div class="opt-ctl">
+        <input type="checkbox" id="optConfirmSshHostKey" aria-describedby="optSshHostKeyHint">
+      </div>
+    </div>
+    <div class="opt-hint" id="optSshHostKeyHint">For saved connections, this browser trusts the first key automatically by default. An attacker could impersonate the host on first use. Turn this on to check the fingerprint yourself. Key changes always require confirmation.</div>
+    <div class="opt-row">
       <label for="optSealed">Encrypt traffic inside websh</label>
       <div class="opt-ctl">
         <input type="checkbox" id="optSealed">
@@ -917,6 +924,22 @@
     <div class="tm-row">
       <button class="btn" id="sealedCancelBtn" onclick="sealedMismatchAnswer(false)">Cancel</button>
       <button class="btn btn-d" id="sealedTrustBtn" onclick="sealedMismatchAnswer(true)">Trust the new key</button>
+    </div>
+  </div>
+</div>
+
+<!-- Verify SSH host key -->
+<div id="sshHostKeyOv" class="ov h" style="z-index:110" role="dialog"
+     aria-modal="true" aria-labelledby="sshHostTitle">
+  <div class="tm-panel">
+    <h2 id="sshHostTitle">Confirm SSH host key</h2>
+    <div id="sshHostAddress" class="tm-sub"></div>
+    <div id="sshHostPrevious" class="tm-sub" style="overflow-wrap:anywhere"></div>
+    <div id="sshHostCurrent" class="tm-sub" style="overflow-wrap:anywhere"></div>
+    <div class="tm-sub">Verify the fingerprint with the server administrator before connecting.</div>
+    <div class="tm-row">
+      <button class="btn" id="sshHostCancel" onclick="answerSshHostKey(false)">Cancel</button>
+      <button class="btn btn-d" id="sshHostTrust" onclick="answerSshHostKey(true)">Trust and connect</button>
     </div>
   </div>
 </div>

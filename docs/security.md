@@ -16,9 +16,60 @@ run websh on a machine you don't share.
 
 ## SSH host keys
 
-The backend connects with `StrictHostKeyChecking=no` by default to avoid
-interactive prompts. **This makes the first connection to any host vulnerable
-to man-in-the-middle attacks** — the server identity is not verified.
+By default the browser automatically trusts the first SSH host key when
+you save a connection or open a saved connection without a stored key.
+**An attacker who intercepts that first connection could impersonate the
+host** ([RFC 4251, section 4.1](https://www.rfc-editor.org/rfc/rfc4251.html#section-4.1)).
+To check the first key yourself, enable **Options → Network → Confirm first
+SSH host key** before connecting. Compare the SHA256 fingerprint with one
+obtained independently from the server administrator.
+
+The browser retries with the exact key offered and stores it in IndexedDB
+per host and port within this deployment after a successful pinned handshake.
+Saved connections and restored saved panes use this key. A change to a
+stored key always requires confirmation and shows both fingerprints.
+Cancelling ends the attempt before SSH authenticates to that host.
+Two windows approving the same new key in the same rotation can both
+connect. If another window approves a different key or rotates it again,
+the stale connection closes.
+
+Browser pinning uses
+[`KnownHostsCommand`](https://man.openbsd.org/ssh_config#KnownHostsCommand),
+introduced in [OpenSSH 8.5](https://www.openssh.org/txt/release-8.5).
+This is a requirement for the SSH client on the websh server. If it
+cannot perform the check, the pinned attempt stops. On a first key or
+a change, the browser checks the SHA256 fingerprint with Web Crypto.
+If that API is unavailable, open websh over HTTPS.
+
+Configured host aliases and bastions retain their routes. For a pinned
+destination the browser waits for the destination key before opening
+the terminal. A `ProxyJump` bastion must therefore be able to authenticate
+without prompting. The target password remains withheld during the wait.
+
+An operator's host CA, matching known-hosts entry or explicit verification
+policy governs new saved connections. The profile keeps its SSH options.
+Settings such as `StrictHostKeyChecking=no` or
+`UserKnownHostsFile=/dev/null` cannot discard a browser pin. A previously
+confirmed key must still match alongside the operator's policy.
+If an operator introduces an external `KnownHostsCommand`, a connection
+with an existing browser pin is refused so the administrator can reconcile
+the two policies.
+
+For a non-default port, websh checks `[host]:port` and looks for
+`@cert-authority` and `@revoked` entries under the unqualified hostname.
+An ordinary key for port 22 stays scoped to that port. A configured
+`HostKeyAlias` takes precedence. Without an operator trust
+source, the browser pins a plain host key. Websh keeps the plain keys in
+the order allowed by the effective
+[`HostKeyAlgorithms`](https://man.openbsd.org/ssh_config#HostKeyAlgorithms)
+list. A certificate-only policy needs a trusted host CA.
+
+An older backend without pinning support cannot open a saved connection
+if this browser has a stored key or **Confirm first SSH host key** is on.
+Otherwise it keeps its legacy behaviour. For legacy connections, unsaved
+manual connections and cached older clients, websh
+connects with `StrictHostKeyChecking=no` by default to avoid
+interactive prompts. In these cases the server identity is unverified.
 
 This is acceptable when:
 - You are connecting to your own servers on a trusted network
