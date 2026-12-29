@@ -34,12 +34,17 @@ class TestTransferIntegrity(LiveServerCase):
         url = self._server_url(f"/api/download?session_id={self.sid}&path=/a.bin")
         with urlopen(url + ("&framed=1" if framed else ""), timeout=5) as response:
             self.assertEqual(response.status, 200)
-            body = response.read()
             if not framed:
+                # urlopen requests Connection: close. Read through EOF because
+                # response.read() stops at Content-Length while the handler
+                # can still be draining stdout. Closing it in cleanup then
+                # lets that handler read the next test's reused pipe fd.
+                body = response.fp.read()
                 self.assertEqual(response.headers["Content-Type"], "application/octet-stream")
                 self.assertEqual(response.headers["Content-Length"], str(size))
                 self.assertEqual(body, data)
                 return
+            body = response.read()
             self.assertEqual(response.headers["Content-Type"], "application/x-websh-download-v1")
             self.assertNotIn("Content-Length", response.headers)
 

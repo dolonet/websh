@@ -650,7 +650,10 @@ test('idle session: deferred save commits via timer with no output frame', async
   const p = {id: 'pi', sid: 'sid-idle', pendingSave: entry,
              persistent: false, tmuxCmd: 'tmux', connectedAt: Date.now()};
   win.scheduleSaveCommit(p);
-  await sleep(2800);  // > SAVE_COMMIT_DELAY_MS (2600)
+  // The timer starts the save. IndexedDB checks run before and after
+  // the POST, so keep the window open until the card is committed.
+  ok(await until(() => saveCalled && win.loadSaved().some(c => c.conn_id && c.name === entry.name), 6000),
+     'idle save committed a local card');
   ok(saveCalled === 1,
      'idle session POSTed the deferred save via timer; got ' + saveCalled);
   ok(!p.pendingSave, 'pendingSave cleared after commit');
@@ -1019,20 +1022,23 @@ test('SSE failing before the first event 3 times in a row falls back to long-pol
   win.nextRetryDelay = () => 1;
   const log = [];
   outputReplies(win, [[200, {data: '', alive: true, cursor: 0}]], log);
-  win.streamOutput(p);
-  for (let i = 0; i < 3; i++) {
-    const es = sources[sources.length - 1];
-    es.readyState = 2; es._err();
-    await sleep(40);
-  }
-  ok(p.sseDisabled === true && p.sseDisabledReason === 'errors',
-     'disabled after 3 early failures; got ' + p.sseDisabled + '/' + p.sseDisabledReason);
-  ok(sources.length === 3, 'no 4th stream; got ' + sources.length);
-  const before = log.length;
-  await sleep(40);
-  ok(log.length > before, 'long-poll is running');
-  sseStop(win, p);
-  cleanup(env);
+  try {
+    win.streamOutput(p);
+    for (let i = 0; i < 3; i++) {
+      // The HTTP recovery check may still be pending. Never send a
+      // second error to an already closed EventSource.
+      const ready = await until(() => sources[i] && p.eventSource === sources[i] && !sources[i].closed, 3000);
+      if (!ready) throw Error('timed out waiting for stream ' + (i + 1));
+      const es = sources[i];
+      es.readyState = 2; es._err();
+    }
+    const before = log.length;
+    ok(await until(() => p.transport === 'long-poll' && log.length > before, 3000),
+       'long-poll keeps requesting output after the third failure');
+    ok(p.sseDisabled === true && p.sseDisabledReason === 'errors',
+       'disabled after 3 early failures; got ' + p.sseDisabled + '/' + p.sseDisabledReason);
+    ok(sources.length === 3, 'exactly three streams; got ' + sources.length);
+  } finally { sseStop(win, p); cleanup(env); }
 });
 
 test('a long-polling pane tries the stream NEXT TO the poll loop and switches when it works', async () => {
@@ -4508,7 +4514,7 @@ test('vault save: same-name re-save reaps prior conn_id from server', async () =
   let p1 = paneList(win)[0];
   p1.connectedAt = Date.now() - 3000;
   win.handleOutputPayload(p1, {data: '', alive: true});
-  await sleep(80);
+  ok(await until(() => p1.conn_id, 3000), 'first card committed to the pane');
   ok(saveBodies.length === 1, 'first /api/save POSTed; got ' + saveBodies.length);
   const firstConnId = saveBodies[0].conn_id;
   const realVaultId = saveBodies[0].vault_id;
@@ -4529,10 +4535,9 @@ test('vault save: same-name re-save reaps prior conn_id from server', async () =
   let p2 = paneList(win)[0];
   p2.connectedAt = Date.now() - 3000;
   win.handleOutputPayload(p2, {data: '', alive: true});
-  // commitVaultSave runs the new local write synchronously after the
-  // POST resolves; the fire-and-forget _bulkDeleteVaultEntry kicks off
-  // in the same tick. Give the IDB resolve + fetch a moment to land.
-  await sleep(120);
+  // Deleting the superseded record takes another IndexedDB read.
+  ok(await until(() => p2.conn_id && deleteUrls.length, 3000),
+     'replacement committed and cleanup requested');
   ok(saveBodies.length === 2, 'second /api/save POSTed; got ' + saveBodies.length);
   const secondConnId = saveBodies[1].conn_id;
   ok(/^[A-Z2-7]{26}$/.test(secondConnId), 'second conn_id well-formed; got ' + secondConnId);
@@ -4728,7 +4733,7 @@ test('F4: explicit save click after sign-out clears the flag and proceeds', asyn
   const p = ps[0];
   p.connectedAt = Date.now() - 3000;
   win.handleOutputPayload(p, {data: '', alive: true});
-  await sleep(80);
+  ok(await until(() => p.conn_id, 3000), 'vault save committed before closing the window');
   ok(saveBody && saveBody.host === '10.0.0.6', 'save POSTed normally');
   cleanup(env);
 });
@@ -4756,7 +4761,7 @@ test('F7: /api/save body carries ssh_options={}', async () => {
   const p = paneList(win)[0];
   p.connectedAt = Date.now() - 3000;
   win.handleOutputPayload(p, {data: '', alive: true});
-  await sleep(80);
+  ok(await until(() => p.conn_id, 3000), 'vault save committed before closing the window');
   ok(saveBody && 'ssh_options' in saveBody, 'ssh_options present on save body');
   ok(typeof saveBody.ssh_options === 'object' &&
      saveBody.ssh_options !== null &&
@@ -4794,7 +4799,7 @@ test('F2: __ephemeralSecrets is non-enumerable + scrubbed after save', async () 
      'JSON.stringify(pendingSave) does NOT contain plaintext password');
   p.connectedAt = Date.now() - 3000;
   win.handleOutputPayload(p, {data: '', alive: true});
-  await sleep(80);
+  ok(await until(() => p.conn_id, 3000), 'vault save committed before closing the window');
   ok(saveBody, '/api/save POSTed');
   // The bag itself is preserved on the original (Object.assign + carry
   // helper at finalizeSuccess hop), but the secret references are
@@ -6535,7 +6540,8 @@ test('right-click paste routes through term.paste, not raw queueInput', async ()
   const termEl = p.el.querySelector('.pane-term');
   termEl.dispatchEvent(new win.MouseEvent('contextmenu',
     {bubbles: true, cancelable: true}));
-  await sleep(40);
+  ok(await until(() => log.some(e => e.action === 'input' && e.body?.session_id === p.sid), 3000),
+     'the input batch was sent');
   ok(p.term._pasteCalls && p.term._pasteCalls.length === 1,
      'term.paste called once; got ' + (p.term._pasteCalls || []).length);
   ok(p.term._pasteCalls[0] === 'line1\nline2\n',
@@ -10826,17 +10832,25 @@ test('solo (break): the bar flips while output floods: still one resize, output 
   await settled(win, a);
   const b = await tSplit(win, a, 'h', 'b.host');
   if (!b) { ok(false, 'setup'); cleanup(env); return; }
-  await settled(win, a);
+  // ResizeObserver may not have delivered the new split geometry yet.
+  // Waiting for equality between two still-old sizes would include the
+  // split's delayed resize in the count for the following close.
+  if (!await until(() => a.term.rows === 22 && serverSize(env, a.sid) === '80x22' &&
+                   !a.resizeTimer && !a._fitInFlight, 2500)) {
+    ok(false, 'the split settled at 80x22 on the client and server before the flood');
+    cleanup(env);
+    return;
+  }
   const written = [];
   const w0 = a.term.write.bind(a.term);
   a.term.write = d => { written.push(typeof d === 'string' ? d : String.fromCharCode.apply(null, Array.from(d))); };
   const mark = env.log.length;
   let n = 0;
   const flood = setInterval(() => { for (let k = 0; k < 5; k++) win.handleOutputPayload(a, {data: b64(win, 'L' + (++n) + '\n'), alive: true}, a.sid); }, 1);
-  await sleep(30);
+  await until(() => n > 20, 1000);
   win.closePane(b.id);
-  await until(() => a.term.rows === 24, 1000);
-  await sleep(300);
+  ok(await until(() => a.term.rows === 24 && serverSize(env, a.sid) === '80x24' &&
+                 !a.resizeTimer && !a._fitInFlight, 2500), 'the close settled on both sides under load');
   clearInterval(flood);
   a.term.write = w0;
   const rs = sizesSent(env, 'sid-a.host', mark);
@@ -11421,6 +11435,14 @@ test('merge: dragging a tab onto an edge of a pane puts its whole layout there; 
   ok(started.length === 0, 'the drag started no upload');
   const sm = tabById(win, tA).querySelector('.tab-split');
   ok(!!sm && markerSays(sm, 2), 'A\'s split marker says "2 panes"');
+  // The merged layout can wait for ResizeObserver and more than one
+  // animation frame. Start watching for duplicates after both fits and
+  // their resize replies have settled, even on a busy machine.
+  ok(await until(() => [a, b].every(p =>
+    p.term.cols === 80 && p.term.rows === 24 - BAR &&
+    p.lastSentCols === p.term.cols && p.lastSentRows === p.term.rows &&
+    !p._fitInFlight && !p.resizeTimer && !p.resizeInFlight), 3000),
+     'both merged panes settled at the new size');
   await sleep(300);
   ok(barShown(env, a) && barShown(env, b) && !toolsShown(env), 'two panes: both bars, no top-bar actions');
   const ra = sizesSent(env, 'sid-a.host', mark), rb = sizesSent(env, 'sid-b.host', mark);
