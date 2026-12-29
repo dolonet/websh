@@ -405,10 +405,18 @@ switch during a drag (resting on another tab) shows that tab without
 saving; a drag that drops nothing shows the tab that was in front at
 the press again, so the saved layout and active tab are untouched.
 The menus ("Move into tab", a pane's "Move to tab") call the same
-`mergeTabInto` / `movePaneToTab`. A tab's name belongs to the tab
-(`t.name`, saved as `name` in its manifest entry): moves into it keep
-it, a tab merged away takes its name with it, a pane taken out gets
-the automatic title. A tab's menu goes when its tab goes (closed by
+`mergeTabInto` / `movePaneToTab`. A single-pane tab's custom title
+follows its pane through a merge and back out, even after a reload.
+The destination keeps its title. Each named pane shows its own name
+in the split and recovers it as a tab title whichever pane is pulled
+out. Previously, removing the source tab discarded its only copy of
+the name. The saved layout keeps each pane's `tabName` and the tab's
+`name`. A split can also record which pane supplied its title
+(`namePane`). Moving that pane out takes its title with it. Closing it
+keeps the existing title on the remaining unnamed sibling. Renaming or
+clearing a group leaves both individual names available after a split.
+A new unnamed pane taken out gets its automatic title.
+A tab's menu goes when its tab goes (closed by
 Alt+W, its shell, another menu): it must not float over the strip
 offering Rename / Close for nothing. Guard: frontend
 `Tabs (step 3)` block, `tab name: …`, `spring: …`, `marker: …`,

@@ -1356,8 +1356,8 @@ function createPane(container) {
     // it. '' means unknown — the file browser then asks the server,
     // which can answer for tmux panes. See the OSC 7 handler below.
     cwd:'',
-    label:'', resizeTimer:null, upload:null, download:null,
-    // Last (cols,rows) we POSTed to the server — used to skip duplicate
+    label:'', tabName:null, resizeTimer:null, upload:null, download:null,
+    // Last (cols,rows) the server acknowledged, used to skip duplicate
     // /api/resize calls when several refit triggers fire in the same
     // tick (settle-loop iterations + ResizeObserver echo; visibility
     // recovery; held-key zoom autorepeat landing on the cap value).
@@ -1754,11 +1754,10 @@ function createTab() {
     `<button class="tab-close" title="Close tab" aria-label="Close tab">${ic('close')}</button>`;
   $('tabs').appendChild(el);
 
-  // `name`: what the user called the tab (null: the label of its active
-  // pane, the automatic title). It belongs to the tab, not to a pane:
-  // panes coming, going or switching never change it.
+  // A name given to a lone pane follows it through a merge. A name
+  // given to a split as a whole stays with the group (no namePane).
   let t = {id: id, root: root, el: el, lastActive: null, activity: false, _key: null,
-           name: null};
+           name: null, namePane: null};
   tabs.push(t);
   wireTab(t);
   document.body.classList.add('has-tabs');
@@ -1796,7 +1795,9 @@ function wireTab(t) {
     if (e.button === 1) { e.preventDefault(); return; }   // no autoscroll
     if (e.button !== 0) return;
     e.preventDefault();
-    if (activeTabId === t.id) { let p = panes[activeId]; if (p) { try { p.term.focus(); } catch (err) {} } }
+    // Focusing the terminal would commit a half-typed name on blur.
+    // Wait until we know whether this press is a click or a drag.
+    if (activeTabId === t.id && !t._edit) { let p = panes[activeId]; if (p) { try { p.term.focus(); } catch (err) {} } }
     startTabDrag(t, e.clientX, e.clientY);
   });
   el.addEventListener('auxclick', e => {
@@ -1894,7 +1895,11 @@ document.addEventListener('mousemove', e => {
   if (tabs.length < 2) return;
   if (!d.moved && Math.abs(e.clientX - d.x0) < DRAG_START_PX
       && Math.abs(e.clientY - d.y0) < DRAG_START_PX) return;
-  if (!d.moved) { d.moved = true; d.t.el.classList.add('dragging'); }
+  if (!d.moved) {
+    d.moved = true;
+    if (d.t._edit) d.t._edit.finish(false, true);
+    d.t.el.classList.add('dragging');
+  }
   let pt = _dragPoint(e);
   d.over = pt.outside ? 'out' : (pt.inPanes ? 'panes' : 'strip');
   let target = d.over === 'panes' ? _tabDropTarget(d, pt, e) : null;
@@ -1937,6 +1942,7 @@ function endTabDrag(e) {
   _springCancel(d);
   if (!d.moved) {
     // A click: now it is safe to bring the tab forward.
+    if (d.t._edit) d.t._edit.finish(true, true);
     if (activeTabId !== d.t.id && tabs.indexOf(d.t) >= 0) showTab(d.t.id);
     return;
   }
@@ -2154,6 +2160,7 @@ function _paneDotState(p) {
 function renderTab(t) {
   if (!t) return;
   let ps = panesInTab(t);
+  syncTabName(t, ps);
   syncTabSolo(t, ps);
   let rank = {on: 0, wait: 1, off: 2};
   let worst = 'on';
@@ -2314,6 +2321,35 @@ function _cleanTabName(v) {
   if (cs.length > TAB_NAME_MAX) s = cs.slice(0, TAB_NAME_MAX).join('').trim();
   return s || null;
 }
+// Keep the connection label for reconnect and for identifying the host
+// even while a pane bar displays the name of its original tab.
+function renderPaneLabel(p) {
+  let el = p.el.querySelector('[data-pane-label]');
+  if (!el) return;
+  el.textContent = p.tabName || p.label;
+  el.title = p.label;
+}
+// Both sides of a move render with their final layout. If the pane
+// that named a tab left, pick a remaining name, or go back to automatic.
+// The pane object identifies the owner even with duplicate names or a
+// drop on the left that changes the layout order.
+function syncTabName(t, ps) {
+  if (t.namePane && !ps.includes(t.namePane)) {
+    t.namePane = ps.find(p => p.tabName) || null;
+    t.name = t.namePane && t.namePane.tabName;
+  }
+  if (ps.length === 1) {
+    let p = ps[0];
+    // An unnamed survivor can inherit a group title. A pane that
+    // already had a name gets its own title back.
+    t.name = p.tabName || t.name;
+    t.namePane = t.name ? p : null;
+    if (p.tabName !== t.name) {
+      p.tabName = t.name;
+      renderPaneLabel(p);
+    }
+  }
+}
 // What a tab is called on screen.
 function tabTitle(t) {
   if (!t) return '';
@@ -2329,6 +2365,14 @@ function setTabName(id, v) {
   let n = _cleanTabName(v);
   if (n === (t.name || null)) return;
   t.name = n;
+  // Renaming a split (including clearing its title) changes only the
+  // group. Each pane must recover its own name when separated again.
+  if (panesInTab(t).length > 1) t.namePane = null;
+  if (t.namePane) {
+    t.namePane.tabName = n;
+    renderPaneLabel(t.namePane);
+    if (!n) t.namePane = null;
+  }
   renderTab(t);
   saveSessions();
 }
@@ -2354,7 +2398,7 @@ function startTabRename(id) {
   lab.parentNode.insertBefore(inp, lab.nextSibling);
   t._edit = inp;
   let done = false;
-  let finish = (save, refocus) => {
+  let finish = inp.finish = (save, refocus) => {
     if (done) return;
     done = true;
     if (t._edit === inp) t._edit = null;
@@ -2833,8 +2877,8 @@ function _tabAnchor(t) {
 // The pane joins tab `tabId`, split to the right of that tab's active
 // pane - or, given `anchorId` (a pane of that tab) and `side`, on that
 // side of that pane (a pane dragged onto a pane edge); that tab is shown
-// with the moved pane active. A tab emptied by the move goes. The tab's
-// name stays; the emptied tab's goes with it.
+// with the moved pane active. A tab emptied by the move goes. The pane
+// keeps its own name while the destination keeps its title.
 function movePaneToTab(id, tabId, anchorId, side) {
   let p = panes[id];
   let to = tabById(tabId);
@@ -3355,6 +3399,9 @@ function _destroyPane(id, terminate) {
 
   let wrap = p.el.parentNode;
   let tab = tabOfPane(p);
+  // A move takes the title along. Closing its owner leaves the title
+  // with the tab, unless the surviving pane has a name of its own.
+  if (tab && tab.namePane === p) tab.namePane = null;
   delete panes[id];
 
   // No panes left → back to the initial-login flow. No pane is
@@ -3611,6 +3658,8 @@ function reconnectPane(id) {
 //      tab in strip order; `active` is the index of the tab in front,
 //      a tab's `active` the id of its last active pane, its optional
 //      `name` what the user called it (absent: the automatic title).
+//      A split can also record which pane supplied its name (`namePane`).
+//      Each named pane keeps its own `tabName` in the layout.
 //      Version 2 (and 1) load as one tab holding that layout.
 const PANES_KEY = 'websh_panes';
 const PANES_VERSION = 3;
@@ -3755,7 +3804,10 @@ function serializeLayout(rootEl) {
 function serializeNode(el) {
   let flex = el.style.flex || '';
   if (el.classList.contains('pane')) {
-    return {type: 'leaf', pane: el.getAttribute('data-pane'), flex: flex};
+    let leaf = {type: 'leaf', pane: el.getAttribute('data-pane'), flex: flex};
+    let p = panes[leaf.pane];
+    if (p && p.tabName) leaf.tabName = p.tabName;
+    return leaf;
   }
   let dir = el.classList.contains('split-h') ? 'h' : 'v';
   let kids = [];
@@ -3781,6 +3833,7 @@ function saveSessions() {
     if (t.id === activeTabId) activeIdx = tabList.length;
     let rec = {layout: layout, active: t.lastActive || null};
     if (t.name) rec.name = t.name;
+    if (t.namePane && layout.type === 'split') rec.namePane = t.namePane.id;
     tabList.push(rec);
   });
   let manifest = {
@@ -5797,8 +5850,7 @@ async function connectPane(p, opts) {
 
   hideReconnectBar(p);
   p.connecting = true;
-  let labelEl = p.el.querySelector('[data-pane-label]');
-  if (labelEl) labelEl.textContent = p.label;
+  renderPaneLabel(p);
   p.term.reset();
   // Only the active pane owns the document title — a background pane
   // (auto-reconnect while the user works elsewhere) must not clobber it.
@@ -6244,8 +6296,7 @@ function finalizeSuccess(opts, result, run) {
 
   hideReconnectBar(p);
   hideTmuxBar(p);
-  let labelEl = p.el.querySelector('[data-pane-label]');
-  if (labelEl) labelEl.textContent = p.label;
+  renderPaneLabel(p);
   p.term.reset();
   // Only the active pane owns the document title — a background pane
   // (auto-reconnect while the user works elsewhere) must not clobber it.
@@ -10927,6 +10978,7 @@ function tryRestoreSessions() {
     if (!node) return null;
     if (node.type === 'leaf') {
       let p = createPane(parent);
+      p.tabName = _cleanTabName(node.tabName);
       if (node.flex) p.el.style.flex = node.flex;
       restored[node.pane] = p;
       return p.el;
@@ -10958,6 +11010,7 @@ function tryRestoreSessions() {
     let before = Object.keys(restored).length;
     build(t.root, tm.layout);
     if (Object.keys(restored).length === before) { removeTab(t); return; }
+    if (t.name && tm.namePane) t.namePane = restored[tm.namePane] || null;
     renderTab(t);    // solo or not BEFORE the fit below: a lone pane has no bar
     panesInTab(t).forEach(q => { try { q.fitAddon.fit(); } catch (e) {} });
     t.lastActive = (tm.active && restored[tm.active]) ? restored[tm.active].id

@@ -249,9 +249,15 @@ export async function run({ b, t }) {
   let s = await settledSize(B, 'SPRB'); t.ok(s.ok, `B after the merge: ${s.text}`);
 
   // 4. Take B out again (new tab), then: a quick pass does not switch.
-  await b.ev(`movePaneToNewTab(${J(B)})`);
+  const barB = mid(await rect(`#panes .pane[data-pane="${B}"] .pane-label`));
+  const plus = mid(await rect('#tabNew'));
+  await mouse('mousePressed', barB, 1);
+  await moveTo(barB, plus, 10);
+  await mouse('mouseReleased', plus, 0);
+  t.ok(await until(async () => (await tabIds()).length === 2, 3000) >= 0, 'dragging B back onto + gives it a tab');
   const tB2 = await tabOf(B);
   await until(async () => await activeTab() === tB2, 3000);
+  t.ok(await label(tB2) === 'work ' + tag, `B keeps its title after dragging it back out (${J(await label(tB2))})`);
   const f2 = mid(await rect(`${tabSel(tB2)} .tab-label`));
   const o2 = mid(await rect(`${tabSel(tA)} .tab-label`));
   await mouse('mouseMoved', f2, 0);
@@ -302,9 +308,10 @@ export async function run({ b, t }) {
   t.ok(await sid(B) === sidB, 'B kept its session');
   t.ok((await menuItems()).length === 0, 'the menu closed');
 
-  // 7. Reload: the layout comes back; a name survives (rename A first).
+  // 7. The menu merger keeps the title too. Rename B again and reload.
   await b.ev(`movePaneToNewTab(${J(B)})`);
   const tB4 = await tabOf(B);
+  t.ok(await label(tB4) === 'work ' + tag, `B keeps its title through the menu move (${J(await label(tB4))})`);
   await b.ev(`(() => { const l = document.querySelector('${tabSel(tB4)} .tab-label');
     l.dispatchEvent(new MouseEvent('dblclick', {bubbles: true, detail: 2})); return 1; })()`);
   await until(() => b.ev(`!!document.querySelector('${tabSel(tB4)} input')`), 2000);
