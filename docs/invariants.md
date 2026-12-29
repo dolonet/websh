@@ -696,6 +696,10 @@ body quietly - no unhandled rejection in the page. The server runs the inner req
 the same `_dispatch` with only path, headers, body and `wfile` swapped
 (`Handler._sealed`), so I1-I4 and O1-O9 hold through it unchanged.
 
+On disk a newly generated sealed identity must survive short writes.
+Publish a complete file or leave no key after a disk error. Guarded by
+backend `TestSealedKeyWrite`.
+
 **X8. Saving a live pane makes it subject to sign-out.** Once the
 vault acknowledges Save, the originating session uses the saved card.
 Its pane and browser storage release the manual credentials, and F5
