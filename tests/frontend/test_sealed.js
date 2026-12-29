@@ -302,7 +302,7 @@ for (const attack of ['outer 410', 'outer busy 503', 'damaged frame', 'missing e
     const p = await connect(env);
     if (!p) { ok(false, 'fixture connected'); cleanup(env); return; }
     const sid = p.sid;
-    if (attack === 'stalled reply') win.INPUT_STALL_MS = 80;
+    let fireStall;
     const exchange = srv.exchange.bind(srv);
     let release, seen;
     const executed = new Promise(resolve => { seen = resolve; });
@@ -344,10 +344,25 @@ for (const attack of ['outer 410', 'outer busy 503', 'damaged frame', 'missing e
     try {
       const unrelated = win.api('resize', {body: {session_id: sid, cols: 333, rows: 22}}).catch(() => null);
       await resizeStarted;
+      if (attack === 'stalled reply') {
+        // A slow resize or encryption can outlast a short real timer,
+        // making SUFFIX fresh input after the warning. Fire the actual
+        // PREFIX timeout only once the suffix is in the queue.
+        const timer = win.setTimeout;
+        win.setTimeout = (fn, ms, ...args) => {
+          if (!p.inputInFlight || ms !== win.INPUT_STALL_MS) return timer.call(win, fn, ms, ...args);
+          win.setTimeout = timer;
+          fireStall = fn;
+          return 0;
+        };
+      }
       typeKeys(win, p, 'PREFIX');
       await executed;
       typeKeys(win, p, 'SUFFIX');
-      if (attack !== 'stalled reply') release();
+      if (attack === 'stalled reply') {
+        ok(p.inputInFlight && p.inputQueue.join('') === 'SUFFIX', 'suffix was queued before the timeout');
+        fireStall();
+      } else release();
       const resized = await unrelated;
       ok(resized && !resized.error, 'overlapping resize keeps its own valid reply');
       ok(await until(() => !p.inputInFlight && !p.flushTimer, 3000), 'uncertain input settled without hanging');

@@ -41,6 +41,18 @@ jobs:
         working-directory: tests/frontend
         run: for f in test_*.js; do node "$f" || exit 1; done
 
+  isolated-browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run isolated Chromium scenarios
+        run: bash tests/e2e/isolated/run.sh HEAD
+      - name: Run compatible scenarios over sealed transport
+        env:
+          E2E_SEALED: '1'
+        run: bash tests/e2e/isolated/run.sh HEAD
+
   php-lint:
     # The PHP proxy shipped untested — not even syntax-checked. The
     # behavioral smoke boots api.php under `php -S` against an echo

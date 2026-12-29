@@ -86,6 +86,26 @@ before starting a server when the prerequisite is absent; the required
 private acceptance run must report zero skips. A loopback target alone is
 not sufficient.
 
+## Disposable release checks
+
+On Linux with Docker and Git, run the committed revision against a private
+SSH server and Chromium. The container generates a one-use password and
+publishes no ports.
+
+    bash tests/e2e/isolated/run.sh HEAD
+    E2E_SEALED=1 bash tests/e2e/isolated/run.sh HEAD
+
+The default run starts with `smoke` and adds `releasefaults` and
+`hostkeytrust` when the selected revision contains them. It also runs
+`workspaces` when present in plain mode. That scenario uses a test
+server that only speaks the plain API.
+
+The runner builds a test image and mounts a read-only Git archive. It
+needs access to the base image, Debian packages and the frontend CDN.
+It accepts a revision followed by scenario names and runner options
+such as `--repeat 3`. Use `--all` for the whole suite, including
+`links`, which requires a tmux version with OSC 8 support.
+
 ## What they touch
 
 A private websh on port `E2E_PORT` (default 18765), started from the
