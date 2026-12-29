@@ -118,14 +118,17 @@ class TestListingMetadataBudget(unittest.TestCase):
                 self.assertFalse(entries['file-link'].get('dir'))
                 self.assertFalse(entries['broken'].get('dir'))
 
-    def test_distinct_non_utf8_names_keep_their_own_metadata(self):
+    def test_unaddressable_names_are_counted_without_actionable_rows(self):
         for name, size in [(b'bad-\xff', 17), (b'bad-\xfe', 23)]:
             with open(os.fsencode(self.files) + b'/' + name, 'wb') as f:
                 f.write(b'x' * size)
+        (self.files / 'bad-\ufffd').write_bytes(b'literal')
+        (self.files / 'привет').write_bytes(b'ordinary')
         entries = self._list(raw=True)
-        self.assertEqual(len(entries), 2)
-        self.assertEqual(sorted(e['size'] for e in entries), [17, 23])
+        self.assertEqual([e['name'] for e in entries], ['привет'])
+        self.assertEqual(entries[0]['size'], 8)
+        self.assertEqual(entries.skipped_names, 3)
 
-    def test_non_gnu_printf_preserves_invalid_filename_metadata(self):
+    def test_non_gnu_stat_omits_ambiguous_names(self):
         self._wrapper('lossy-printf')
-        self.test_distinct_non_utf8_names_keep_their_own_metadata()
+        self.test_unaddressable_names_are_counted_without_actionable_rows()

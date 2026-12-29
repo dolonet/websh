@@ -229,6 +229,10 @@ Raw request body = file bytes (`Content-Length` required, capped by
 Streams into `$HOME/<path>` over the ControlMaster. Reply
 `{"ok": true, "bytes": n, "path": "$HOME/<path>"}` / `{"error": ...}`.
 
+An empty file requires an explicit `&offset=0` and either a zero-byte
+binary request or a text piece containing `{"b64":""}`. Missing lengths,
+empty legacy overwrites and empty pieces at other offsets are rejected.
+
 With `&offset=N` the body is one piece of the file. Use a unique staging
 path for each new file, and reuse that path only for pieces and retries
 of the same immutable file. Every offset, including zero, requires the
@@ -293,6 +297,14 @@ final path (the `upload` event only sees the staging name in `$HOME`).
   pane's current directory. A short-lived session still gets
   `{"ok": false, "non_persistent": true}` for compatibility.
 
+The server prepares the file on the destination filesystem, copying it
+there when a hard link is unavailable. The copy uses `cp -p` to preserve
+permissions. If the destination cannot preserve the metadata and the
+copy fails, placement stops with the remote error. Concurrent placements
+reserve distinct names. Existing entries, including dangling links, count
+as collisions. The original staging file stays in place until publication
+succeeds. The side channel uses `UPLOAD_TIMEOUT` for placement.
+
 The browser binds the upload queue, placement and cleanup to the
 original session. It retries placement only on an explicit
 before-execution refusal (`rate_limited`, `busy` or `restarting`).
@@ -317,6 +329,12 @@ Reply `{"ok": true}`.
 ### GET /api/ls?session_id=&path=[&cwd=1]
 Remote directory listing. Reply: `{"path": abs, "entries":
 [{"name", "type": "d|f|l|o", "size", "mtime"}, ...]}`.
+
+If a filename cannot round-trip as UTF-8, or contains the replacement
+character U+FFFD, it is omitted. Optional `skipped_names` counts omitted
+rows. A directory with an ambiguous path returns an error without entries.
+Older clients can still send cached display names, so file operations
+also reject ambiguous paths. A valid UTF-8 symlink name remains usable.
 
 `cwd=1` ignores `path` and lists the pane's current working directory
 instead, so "where am I" and "what is there" stay one ssh roundtrip.
@@ -375,6 +393,12 @@ existing target. Reply `{"ok": true}`, or an error: `404` "no such
 file or directory", `409` "a file with that name already exists",
 otherwise the remote's reason; `400` for a bad path or name.
 
+For a directory, the server reserves the new name and uses `mv -T` or
+a direct rename through Perl or Python 3 on the remote host. If none
+is available, the operation fails with a message naming the required
+tools. Releasing the reservation before running plain `mv` could allow
+another operation to claim the destination.
+
 #### Side-channel failure statuses
 rm / mkdir / mv map the failure reason to a status: `404` no such
 file; `409` exists / not empty / busy / not a directory / is a
@@ -405,6 +429,17 @@ The client checks both counts, rejects missing or trailing data and
 saves only payload bytes. This detects growth and truncation, but a
 same-size edit during transfer can still change the contents. PHP
 passes the headers and body through unchanged.
+
+For a single framed download opened by a user gesture, browsers with
+`showSaveFilePicker` can stream into a temporary file. The client
+commits only after checking the final count and end of stream. Cancelling
+waits for the disk writer to abort before the pane can start another
+transfer. The [save picker](https://wicg.github.io/file-system-access/#api-showsavefilepicker)
+can create or clear the selected file before the request even starts.
+Choose a new name to preserve an existing file. After a failure or
+cancellation, check the selected file. It may be empty. Websh never
+deletes it. Bulk downloads and browsers without access to the picker
+use the usual browser download flow.
 
 Without `framed=1` the legacy response remains
 `application/octet-stream` with `Content-Disposition` and, when known,

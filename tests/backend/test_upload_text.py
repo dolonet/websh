@@ -104,6 +104,19 @@ class TestUploadTextConfig(LiveServerCase):
 
 class TestUploadTextBody(_UploadCase):
 
+    def test_empty_first_piece_creates_a_file_without_erasing_staged_bytes(self):
+        for text in (False, True):
+            with self.subTest(text=text):
+                name = ".websh-tmp-empty-" + str(text)
+                code, reply = self.up(name, b"", offset=0, text=text)
+                self.assertEqual(code, 200, reply)
+                self.assertEqual((reply["bytes"], reply["size"]), (0, 0))
+                self.assertEqual(self.file(name), b"")
+                self.assertEqual(self.up(name, b"keep", offset=0, text=text)[0], 200)
+                code, reply = self.up(name, b"", offset=0, text=text)
+                self.assertEqual((code, reply.get("size")), (409, 4))
+                self.assertEqual(self.file(name), b"keep")
+
     def test_decoded_bytes_are_written_with_the_raw_reply_shape(self):
         data = os.urandom(70000) + b"\x00\xff\n{\"b64\": \"x\"}"
         code, j = self.up(".websh-tmp-t1", data, offset=0)

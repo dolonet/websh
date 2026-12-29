@@ -28,8 +28,9 @@ $action  = (isset($_GET['action']) && is_string($_GET['action'])) ? $_GET['actio
 // Some shared hosts cap this hard, in which case the stream is killed
 // after the cap and the browser falls back to long-poll automatically.
 // A sealed request may carry the stream too (its action is inside the
-// encrypted frame), so it gets the same window.
-if ($action === 'stream' || $action === 'sealed') {
+// encrypted frame). Placement can copy a large file across filesystems,
+// so leave its timeout to the backend too.
+if ($action === 'stream' || $action === 'sealed' || $action === 'upload_finalize') {
     @set_time_limit(0);
 } else {
     @set_time_limit(55);
@@ -377,7 +378,7 @@ function proxy_pass($url) {
         $in = json_body($ch, false);
         $extra[] = 'Expect:';
         $extra[] = 'Content-Type: application/json';
-        $timeout = 30;
+        $timeout = ($_GET['action'] ?? '') === 'upload_finalize' ? 0 : 30;
     } elseif ($method === 'DELETE') {
         curl_setopt($ch, CURLOPT_CUSTOMREQUEST, 'DELETE');
         $timeout = 10;
@@ -402,7 +403,11 @@ function proxy_pass($url) {
 }
 
 function proxy_upload($url) {
-    $len = isset($_SERVER['CONTENT_LENGTH']) ? intval($_SERVER['CONTENT_LENGTH']) : 0;
+    // Zero is a real empty first piece. Never synthesize it from
+    // a missing length (for example a chunked body).
+    $declared = isset($_SERVER['CONTENT_LENGTH']) ? (string) $_SERVER['CONTENT_LENGTH'] : '';
+    if (!preg_match('/^[0-9]+$/D', $declared)) body_error(400, 'invalid Content-Length');
+    $len = intval($declared);
     $in = fopen('php://input', 'rb');
     if (!$in) {
         header('HTTP/1.1 500 Internal Server Error');

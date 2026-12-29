@@ -129,7 +129,6 @@ class TestTransferIntegrity(LiveServerCase):
         for name in (original, original + "(1)"):
             self.assertEqual((home / name).read_bytes(), b"keep")
         cmd = session._mux_run.call_args.args[0]
-        self.assertIn('o="$f"', cmd)
         self.assertNotIn('${f%(*)}', cmd)
         self.assertNotIn("pane_current_path", cmd)
 

@@ -293,7 +293,12 @@ before offering a file. Legacy raw responses require the advertised
 length to match. Without a length the user gets an explicit warning,
 including for a bulk download.
 Guards include backend `test_transfer_integrity.py` and frontend
-`test_download.js`.
+`test_download.js`. When the user selects an output file, wait for
+each write and verify the end before closing the writer. Cancel or
+abort on transfer failure. Selecting a name can already create an empty
+file. Warn the user to check that file after an error or cancellation.
+Never delete a file the user selected. Guarded in both modes by frontend
+`test_download_picker.js`.
 
 **O12. An upload belongs to the session that accepted the first piece.**
 A reconnect stops the queue. Cleanup goes to the original session.
@@ -311,7 +316,12 @@ channel. If an old server cannot place a short-lived pane's upload,
 show the temporary path in the home folder and leave the file there.
 Guards include backend `test_transfer_integrity.py`, frontend
 `test_upload_placement.js` and `unconfirmed move identifies both possible
-locations and explains why`.
+locations and explains why`. Concurrent uploads must keep both sets of
+bytes and any pre-existing dangling symlink. An empty file is still a
+file. Preserve every byte of the destination directory name, including
+newlines immediately before the one appended by tmux. Guards include
+`TestSideChannelSnippetsExecuted`, `TestUploadTextBody`,
+`TestPaneDirectory` and browser `releasefaults`.
 
 **O13. The tmux export bounds memory during capture.** A single long
 line can exceed the tail limit. Drain both pipes, retain the newest
@@ -533,7 +543,18 @@ GNU `stat` avoids one metadata process per entry while preserving filename,
 size, timestamp and symlink semantics, including newline-containing names.
 Other dialects use the compatibility fallback when raw filename identity
 cannot be preserved; uutils can replace invalid UTF-8 bytes in `%n`, so its
-lossy filename output must never match metadata to the wrong entry. Listing prefetch is read-only and scoped to one
+lossy filename output must never match metadata to the wrong entry.
+A file-browser row and its directory must identify the original path
+byte-for-byte. Omit and count ambiguous row names, reject an ambiguous
+working directory, and refuse actions against old replacement-decoded paths.
+Show the number of skipped names. After a lost delete reply, stop and
+report confirmed deletions and the unknown outcome. Preserve the actual
+remote error when available. If a directory cannot be renamed safely,
+leave the source intact and explain the limitation. Guards include
+`TestSideChannelSnippetsExecuted`, `TestDirectoryIdentity`,
+`TestTildePaths`, `test_directory_identity.js`
+and frontend `file browser: bulk delete stops honestly`.
+Listing prefetch is read-only and scoped to one
 pane, session and known nonempty OSC 7 directory. With unknown current
 directory, every open resolves a fresh listing; background results cannot
 safely establish that the shell stayed in the same place. Known directories

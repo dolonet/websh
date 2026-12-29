@@ -12,15 +12,6 @@ function $(id){ return document.getElementById(id) }
 // so dynamically built buttons (pane bar, search bar, file rows) use the
 // same set as the static markup instead of ad-hoc emoji/glyphs.
 function ic(name){ return '<svg class="ic"><use href="#i-' + name + '"></use></svg>' }
-function icEl(name){
-  const SVG = 'http://www.w3.org/2000/svg';
-  let svg = document.createElementNS(SVG, 'svg');
-  svg.setAttribute('class', 'ic');
-  let use = document.createElementNS(SVG, 'use');
-  use.setAttribute('href', '#i-' + name);
-  svg.appendChild(use);
-  return svg;
-}
 // HTML-escape for BOTH text and attribute context. The old
 // textContent->innerHTML trick only covered & < > - a remote filename
 // containing a double quote could then close an attribute and add its
@@ -4291,6 +4282,7 @@ function endSession(p, o) {
   // reconnect starts somewhere else and must re-learn it.
   p.cwd = '';
   p.osc7Host = null;     // a new session pins its own OSC 7 host
+  if (p.upload) uploadActive(p, p.upload);  // stop this session's queue now
   p.outCursor = 0;       // cursors are per session
   p.serverCursor = null;
   clearTimeout(p.saveCommitTimer);
@@ -7646,19 +7638,21 @@ function renderServerConnections() {
 // ── File upload (binary stream via SSH ControlMaster) ───────────────
 function delay(ms) { return new Promise(r => { setTimeout(r, ms); }); }
 
-function bgSend(u, data) {
-  if (!u || !u.bgSid) return Promise.reject(new Error('no background session'));
-  return api('input', { body: { session_id: u.bgSid, data: data } });
-}
 function triggerUpload(id) {
   let p = panes[id];
   if (!p || !p.sid || p.upload || (!p.host && !p.connection)) return;
-  p.el.querySelector(`[data-upload-input="${id}"]`).click();
+  let input = p.el.querySelector(`[data-upload-input="${id}"]`);
+  input.uploadSid = p.sid;
+  input.click();
 }
 
 function handleUpload(id, input) {
   let files = Array.prototype.slice.call(input.files || []);
   input.value = '';
+  if (input.uploadSid && (!panes[id] || input.uploadSid !== panes[id].sid)) {
+    showToast('Session changed. Choose the files again.', 'warn');
+    return;
+  }
   startUploadFiles(id, files);
 }
 
@@ -7719,7 +7713,8 @@ function showDropTargetOn(el, why, msg) {
 }
 
 function showDropTarget(p) {
-  showDropTargetOn(p.el, uploadBlocker(p), 'Drop to upload');
+  showDropTargetOn(p.el, uploadBlocker(p), p.persistent
+    ? 'Drop to upload' : 'Drop to upload to $HOME. Use the file browser to choose a folder.');
 }
 
 function hideDropTarget(el) {
@@ -7820,6 +7815,10 @@ window.addEventListener('blur', clearAllDropTargets);
 function uploadActive(p, u) {
   if (!u || u.cancelled || p.upload !== u) return false;
   if (u.sid === p.sid) return true;
+  if (u.placing) {
+    finishUpload(p, false, describeFinalizeError('The terminal session changed', u));
+    return false;
+  }
   finishUpload(p, false, 'The terminal session changed. Check the original host' +
                (u.currentTmp ? ' for ' + u.currentTmp + ' in your home folder' : '') + '.');
   return false;
@@ -7837,9 +7836,9 @@ async function finalizeUploadedFile(p) {
   for (let attempt = 0; uploadActive(p, u); attempt++) {
     u.placing = true;
     let r = await api('upload_finalize', {body: body});
-    if (u.cancelled || p.upload !== u) return;
+    if (!uploadActive(p, u)) return;
     if (r && r._status === 200 && r.ok === true && !r.error &&
-        typeof r.path === 'string' && r.path) {
+        typeof r.path === 'string' && r.path.startsWith('/')) {
       u.placing = false;
       u.placed.push(r.path);
       return;
@@ -7886,7 +7885,8 @@ function describeFinalizeError(err, u) {
     why = 'it could not be moved to ' + where + (reason ? ' (' + reason + ')' : '');
   }
   if (u && u.placing) {
-    return 'Move unconfirmed — ' + why + '. Check ' + where + ' and look for ' +
+    return 'Move unconfirmed. ' + why + '. Check ' + where + ' for ' +
+      (u.currentFile || 'the file') + ' or a numbered copy and look for ' +
       u.currentTmp + ' in your home folder before retrying.';
   }
   return 'saved to your home folder' + tmp + ', but ' + why;
@@ -8006,7 +8006,9 @@ function uploadNextFile(p) {
   u.sealExtra = Math.random() < 0.5;
   // This browser found binary uploads blocked recently: start as text.
   if (!u.text && uploadTextAvailable() && uploadTextMarked()) u.text = true;
-  if (serverConfig && serverConfig.upload_chunks && file.size > 0) {
+  // An empty file is one explicit zero-byte piece at offset zero. The
+  // legacy whole-file path would have permission to truncate a file.
+  if (file.size === 0 || (serverConfig && serverConfig.upload_chunks)) {
     sendUploadPiece(p, u, file, 0);
   } else {
     sendUploadWhole(p, u, file);
@@ -8132,7 +8134,7 @@ function sendUploadPiece(p, u, file, offset) {
     clearWatchdog();
     let deadline = Date.now() + stallMs;
     let expire = () => {
-      if (!u || u.cancelled || p.upload !== u) return;
+      if (!uploadActive(p, u)) return;
       // Timer/clock rounding can run this callback a millisecond early.
       // Wait only the remaining time: treating that as a failed attempt
       // would retry before the shared budget expires, then grant a new
@@ -8156,7 +8158,7 @@ function sendUploadPiece(p, u, file, offset) {
   // bytes actually moving keep a slow-but-live upload alive.
   let lastLoaded = 0;
   xhr.upload.onprogress = e => {
-    if (!u || u.cancelled) return;
+    if (!uploadActive(p, u)) return;
     // A text piece is ~4/3 of the bytes it carries: show file bytes.
     u.fileOffset = offset + (asText && e.total
       ? Math.floor((end - offset) * Math.min(1, e.loaded / e.total)) : e.loaded);
@@ -8191,7 +8193,7 @@ function sendUploadPiece(p, u, file, offset) {
   // `stall`: no reply at all (the watchdog, a timeout) - a cut, but never
   // a reason to try text: nothing says binary was refused.
   let retry = (why, cut, stall) => {
-    if (!u || u.cancelled || p.upload !== u) return;
+    if (!uploadActive(p, u)) return;
     clearWatchdog();
     if (cut) u.cutSeen = true;
     u.lastFailStall = !!stall;
@@ -8218,7 +8220,7 @@ function sendUploadPiece(p, u, file, offset) {
     setTimeout(() => sendUploadPiece(p, u, file, offset), delay);
   };
   xhr.onload = () => {
-    if (!u || u.cancelled) return;
+    if (!uploadActive(p, u)) return;
     clearWatchdog();
     let resp = null;
     try { resp = JSON.parse(xhr.responseText); } catch (e) {}
@@ -8322,7 +8324,7 @@ function sendUploadPadding(p, u, file) {
   xhr.timeout = UPLOAD_CHUNK_TIMEOUT_MS;
   let done = () => { if (u && !u.cancelled && p.upload === u) uploadFileDone(p, u, file); };
   xhr.onload = () => {
-    if (!u || u.cancelled || p.upload !== u) return;
+    if (!uploadActive(p, u)) return;
     if (xhr.status !== 200) { done(); return; }
     u.sealSent += step;
     sendUploadPadding(p, u, file);
@@ -8331,19 +8333,19 @@ function sendUploadPadding(p, u, file) {
   xhr.send(null);
 }
 
-// Older servers (no config.upload_chunks) and empty files: one request.
+// Older servers without config.upload_chunks take a single request.
 function sendUploadWhole(p, u, file) {
   let xhr = newApiXhr(sealedOn() ? {to: u.sealT || sealedUploadBucket(file.size)} : null);
   u.xhr = xhr;
   xhr.open('POST', uploadUrl(u), true);
   xhr.setRequestHeader('Content-Type', 'application/octet-stream');
   xhr.upload.onprogress = e => {
-    if (!u || u.cancelled) return;
+    if (!uploadActive(p, u)) return;
     u.fileOffset = e.loaded;
     updateUploadProgress(p);
   };
   xhr.onload = () => {
-    if (!u || u.cancelled) return;
+    if (!uploadActive(p, u)) return;
     let resp = null;
     try { resp = JSON.parse(xhr.responseText); } catch(e) {}
     if (xhr.status !== 200 || !resp || !resp.ok) {
@@ -8352,7 +8354,7 @@ function sendUploadWhole(p, u, file) {
     uploadFileDone(p, u, file);
   };
   xhr.onerror = () => {
-    if (u && !u.cancelled) finishUpload(p, false, describeUploadError(xhr, null, u));
+    if (uploadActive(p, u)) finishUpload(p, false, describeUploadError(xhr, null, u));
   };
   xhr.send(file);
 }
@@ -8366,6 +8368,7 @@ function showUploadProgress(p) {
     prog.querySelector('.upload-progress-bar').style.width = '0%';
     prog.querySelector('.upload-progress-bar').style.background = '';
     prog.querySelector('.upload-progress-text').textContent = '';
+    prog.querySelector('.upload-progress-text').title = '';
     prog.classList.remove('h');
   }
   paintFbXfer(p);
@@ -8472,8 +8475,14 @@ function finishUpload(p, success, reason) {
       }
     } else {
       bar.style.background = 'var(--dg)';
-      text.textContent = reason ? 'Upload failed: ' + reason : 'Upload failed';
+      let remaining = (u.files || []).length - (u.fileIndex || 0) - 1;
+      text.textContent = 'Upload failed' + (reason ? ': ' + reason : '') +
+        (placed.length ? '. Saved ' + placed.length : '') +
+        (staged.length ? '. Staged ' + staged.length : '') +
+        (remaining > 0 ? '. Files not sent: ' + remaining : '');
+      showToast(text.textContent, 'err');
     }
+    text.title = [text.textContent, ...placed, ...staged].join('\n');
   });
 }
 
@@ -8520,7 +8529,7 @@ function triggerDownload(id) {
 }
 
 // A fetch chunk can split any field or contain many complete records.
-// Only payload slices reach the Blob. A zero length announces the final
+// Only payload slices reach the writer or Blob. A zero length marks the final
 // count, never an empty piece. Read past it for EOF (in sealed mode,
 // that read also verifies the encrypted end frame).
 async function* downloadBytes(reader, framed, dl, progress) {
@@ -8610,8 +8619,20 @@ async function startFastDownload(id, path, o) {
   let filename = path.split('/').pop() || 'download';
   let ctrl = new AbortController();
   let reader;
+  let sink = null, openingSink = null, abortingSink = null;
+  function abortSink() {
+    if (openingSink && !abortingSink && !dl.committing) {
+      // A cancellation may race createWritable itself. Wait for that
+      // handle, then release it before another save can claim the slot.
+      abortingSink = openingSink.then(writer => writer.abort(), () => {}).catch(() => {
+        dl.abortFailed = true;
+      });
+      openingSink = null;
+    }
+    return abortingSink;
+  }
   let dl = p.download = {cancelled: false, filename: filename, received: 0, total: null,
-                         abort: () => { ctrl.abort(); _quietCancel(reader); }};
+                         abort: () => { ctrl.abort(); _quietCancel(reader); return abortSink(); }};
   let active = () => p.download === dl && !dl.cancelled;
   showUploadProgress(p);
   updatePaneBadge(p);
@@ -8619,6 +8640,27 @@ async function startFastDownload(id, path, o) {
   let url = API + '?action=download&session_id=' + encodeURIComponent(p.sid) +
             '&path=' + encodeURIComponent(path) + (framed ? '&framed=1' : '');
   try {
+    let fileHandle = null;
+    // A picker must be opened in the original user gesture. A bulk queue
+    // runs in the background and keeps the browser's normal downloads.
+    if (framed && !(o && o.bulk) && typeof window.showSaveFilePicker === 'function' &&
+        (!navigator.userActivation || navigator.userActivation.isActive)) {
+      let suggestedName = filename.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_');
+      try {
+        fileHandle = await window.showSaveFilePicker({suggestedName});
+        // The picker itself can create or clear a file before fetch or
+        // createWritable. Aborting a writer cannot undo that choice.
+        dl.saveWarning = 'Check the destination file. It may be empty.';
+      } catch (e) {
+        if (e.name === 'AbortError') {
+          if (active()) cancelDownload(id);
+          return false;
+        }
+        // Embedded browsers may expose the method but forbid the picker.
+        if (e.name !== 'SecurityError') throw e;
+      }
+    }
+    if (!active()) return false;
     let resp = await apiFetch(url, {signal: ctrl.signal});
     if (!active()) { _quietCancel(resp.body); return false; }
     if (!resp.ok) throw new Error((await resp.json()).error || 'Download failed');
@@ -8653,15 +8695,32 @@ async function startFastDownload(id, path, o) {
         paintFbXfer(p);
       });
     }
-    let blob = await downloadBlob(downloadBytes(reader, framed, dl, progress));
-    if (!active()) return false;
-    if (blob.size !== dl.received) throw new Error('Download incomplete');
-    let a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    a.download = filename;
-    document.body.appendChild(a);
-    try { a.click(); }
-    finally { document.body.removeChild(a); URL.revokeObjectURL(a.href); }
+    let bytes = downloadBytes(reader, framed, dl, progress);
+    if (fileHandle) {
+      openingSink = fileHandle.createWritable();
+      sink = await openingSink;
+      if (!active()) return false;
+      for await (let chunk of bytes) {
+        if (!active()) return false;
+        await sink.write(chunk);
+      }
+      if (!active()) return false;
+      // Only a verified end commits the temporary file to disk.
+      dl.committing = true;
+      await sink.close();
+      dl.saveWarning = '';
+      openingSink = null;
+    } else {
+      let blob = await downloadBlob(bytes);
+      if (!active()) return false;
+      if (blob.size !== dl.received) throw new Error('Download incomplete');
+      let a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = filename;
+      document.body.appendChild(a);
+      try { a.click(); }
+      finally { document.body.removeChild(a); URL.revokeObjectURL(a.href); }
+    }
     let warning = null;
     if (!framed && dl.total === null) {
       warning = 'Older server — download may be incomplete';
@@ -8672,10 +8731,24 @@ async function startFastDownload(id, path, o) {
     return true;
   } catch (e) {
     if (active()) {
-      dl.abort();
-      await finishDownload(p, false, e.message || 'Download failed', settleDelay);
+      let closing = dl.committing;
+      dl.committing = false;
+      await dl.abort();
+      if (!active()) return false;
+      let message = e.message || 'Download failed';
+      if (dl.saveWarning) {
+        message = (closing || dl.abortFailed ? 'Save unconfirmed. ' : '') +
+          dl.saveWarning + ' ' + message;
+        dl.saveWarning = '';
+        settleDelay = 6000;
+      }
+      await finishDownload(p, false, message, settleDelay);
     }
     return false;
+  } finally {
+    await abortSink();
+    // A pane can disappear, or cancellation can race the picker itself.
+    if (dl.saveWarning) showToast(dl.saveWarning, 'warn');
   }
 }
 
@@ -8698,15 +8771,29 @@ function finishDownload(p, success, msg, settleDelay) {
   });
 }
 
-function cancelDownload(id) {
+async function cancelDownload(id) {
   let p = panes[id];
   if (!p || !p.download) return;
-  if (p.download.cancelled) { dismissTransfer(p, 'download'); return; }
-  p.download.cancelled = true;
-  if (p.download.abort) p.download.abort();
-  settleTransfer(p, 'download', 2000, (bar, text) => {
+  let dl = p.download;
+  if (dl.cleaning) return;
+  if (dl.cancelled) { dismissTransfer(p, 'download'); return; }
+  if (dl.committing) return;
+  dl.cancelled = true;
+  let warning = dl.saveWarning;
+  dl.saveWarning = '';
+  let cleanup = dl.abort && dl.abort();
+  if (cleanup) {
+    dl.cleaning = true;
+    try { await cleanup; } finally { dl.cleaning = false; }
+    if (p.download !== dl || panes[id] !== p) {
+      if (warning) showToast(warning, 'warn');
+      return;
+    }
+  }
+  settleTransfer(p, 'download', warning ? 6000 : 2000, (bar, text) => {
     bar.style.background = 'var(--wn)';
-    text.textContent = 'Cancelled';
+    text.textContent = (dl.abortFailed ? 'Cancellation unconfirmed' : 'Cancelled') +
+      (warning ? '. ' + warning : '');
   });
 }
 
@@ -9032,6 +9119,10 @@ function loadFbDir(path, o) {
         fbLoadFailed(list, path, o, r.error || 'Failed to load');
         return;
       }
+      if (r.path.includes('\ufffd')) {
+        fbLoadFailed(list, path, o, 'This directory path cannot be identified safely. Use the terminal.');
+        return;
+      }
       // A fresh directory starts unfiltered — a filter left over from
       // the previous listing would silently hide most of the new one.
       // A re-list of the SAME directory (after rm/mv/mkdir) keeps it.
@@ -9040,7 +9131,7 @@ function loadFbDir(path, o) {
       }
       setFbPath(r.path);
       _fbListedSid = reqSid;
-      renderFbEntries(r.entries, r.path);
+      renderFbEntries(r.entries, r.path, r.skipped_names || 0);
     })
     .catch(e => {
       if (stale() || (e && e.name === 'AbortError')) return;
@@ -9169,7 +9260,11 @@ function watchFbWindow(list) {
   };
 }
 
-function renderFbEntries(entries, absPath) {
+function renderFbEntries(entries, absPath, skipped = 0) {
+  // An older server may still return replacement-decoded names.
+  let usable = entries.filter(e => !e.name.includes('\ufffd'));
+  skipped += entries.length - usable.length;
+  entries = usable;
   let list = $('fbList');
   stopFbWindow();
   let large = entries.length >= FB_WINDOW_MIN && typeof ResizeObserver !== 'undefined';
@@ -9181,7 +9276,7 @@ function renderFbEntries(entries, absPath) {
   // navigation (or a delete) would aim an action at a different file.
   _fbSel.clear();
   _fbSelAnchor = null;
-  list.innerHTML = '';
+  let rows = document.createDocumentFragment();
   if (absPath !== '/') {
     let parent = absPath.lastIndexOf('/') > 0
       ? absPath.substring(0, absPath.lastIndexOf('/')) : '/';
@@ -9191,7 +9286,7 @@ function renderFbEntries(entries, absPath) {
     row.dataset.parent = '1';
     row.addEventListener('click', () => loadFbDir(parent));
     makeFbRowKeyboardable(row);
-    list.appendChild(row);
+    rows.appendChild(row);
   }
   for (let e of sortFbEntries(entries)) {
     let fullPath = absPath.endsWith('/') ? absPath + e.name : absPath + '/' + e.name;
@@ -9234,13 +9329,16 @@ function renderFbEntries(entries, absPath) {
       wireFbRow(row, fullPath, e.name, e.type);
     }
     makeFbRowKeyboardable(row);
-    list.appendChild(row);
+    rows.appendChild(row);
   }
-  if (!entries.length) {
+  if (skipped || !entries.length) {
     let m = document.createElement('div');
-    m.className = 'fb-msg'; m.textContent = 'Empty directory';
-    list.appendChild(m);
+    m.className = 'fb-msg';
+    m.textContent = skipped ? skipped + (skipped === 1 ? ' name hidden' : ' names hidden') +
+      '. Use the terminal to access filenames the browser cannot identify safely.' : 'Empty directory';
+    rows.appendChild(m);
   }
+  list.replaceChildren(rows);
   // Apply the dotfile toggle and any active name filter to the fresh rows.
   if (large) _fbWindow = watchFbWindow(list);
   applyFbVisibility();
@@ -9288,10 +9386,34 @@ function makeFbRow(type, name, size, mtime, o) {
   return row;
 }
 
+// Parse the static controls once per kind of row. Only detached,
+// empty templates are shared across listings, never a path or listener.
+const fbRowTemplates = new Map();
+function fbRowTemplate(icon, dirLink, noActions) {
+  let key = noActions ? 'parent' : dirLink ? 'dirLink' : icon;
+  let row = fbRowTemplates.get(key);
+  if (row) return row;
+  row = document.createElement('div');
+  // The empty controls on ".." keep the metadata columns aligned.
+  row.innerHTML =
+    (noActions ? '<span class="fb-ck-sp" style="width:14px;flex-shrink:0"></span>'
+               : '<input type="checkbox" class="fb-ck" tabindex="-1">') +
+    '<span class="fb-ic">' + ic(icon) + '</span>' +
+    '<span class="fb-nm">' +
+      (dirLink ? '<span class="fb-lnk" title="Link to a folder">' + ic('link') + '</span>' : '') +
+    '</span><span class="fb-sz"></span><span class="fb-dt"></span>' +
+    '<span class="fb-act">' + (noActions ? '' :
+      '<button type="button" class="fb-ren" data-fb-ren title="Rename">' + ic('pencil') + '</button>' +
+      '<button type="button" class="fb-del" data-fb-del title="Delete">' + ic('close') + '</button>') +
+    '</span>';
+  fbRowTemplates.set(key, row);
+  return row;
+}
+
 function fillFbRow(row, size, mtime, noActions) {
   let {name, type, dirlink} = row.dataset;
   let dirLink = dirlink === '1';
-  let icon = ic(type === 'd' || dirLink ? 'folder' : type === 'l' ? 'link' : 'file');
+  let icon = type === 'd' || dirLink ? 'folder' : type === 'l' ? 'link' : 'file';
   let sizeStr = '';
   if (size !== null && size !== undefined) {
     if (size < 1024) sizeStr = size + ' B';
@@ -9299,35 +9421,19 @@ function fillFbRow(row, size, mtime, noActions) {
     else if (size < 1073741824) sizeStr = (size / 1048576).toFixed(1) + ' MB';
     else sizeStr = (size / 1073741824).toFixed(1) + ' GB';
   }
-  // Rename + delete live in a fixed-width group at the far right, after
-  // the metadata columns. The ".." row gets no buttons, but the empty
-  // group keeps its width so the size/date columns stay aligned.
-  if (dirLink) row.firstElementChild.insertAdjacentHTML('beforeend',
-    '<span class="fb-lnk" title="Link to a folder">' + ic('link') + '</span>');
-  row.insertAdjacentHTML('afterbegin',
-    (noActions ? '<span class="fb-ck-sp" style="width:14px;flex-shrink:0"></span>'
-               : '<input type="checkbox" class="fb-ck" tabindex="-1">') +
-    '<span class="fb-ic">' + icon + '</span>');
-  row.insertAdjacentHTML('beforeend',
-    '<span class="fb-sz">' + esc(sizeStr) + '</span>' +
-    '<span class="fb-dt">' + esc(fbDate(mtime)) + '</span>' +
-    '<span class="fb-act"></span>');
-  // The action buttons carry the (remote-controlled) filename in an
-  // attribute, so they are built with the DOM API: setAttribute never
-  // parses markup, whatever the name contains.
+  // The filename node belongs to this row and stays in place during
+  // scroll. Keep all remote-controlled values out of the HTML parser.
+  let controls = fbRowTemplate(icon, dirLink, noActions).cloneNode(true);
+  let nameNode = row.firstElementChild;
+  let placeholder = controls.querySelector('.fb-nm');
+  if (dirLink) nameNode.appendChild(placeholder.firstElementChild);
+  while (placeholder.previousSibling) row.prepend(placeholder.previousSibling);
+  while (placeholder.nextSibling) row.appendChild(placeholder.nextSibling);
+  row.querySelector('.fb-sz').textContent = sizeStr;
+  row.querySelector('.fb-dt').textContent = fbDate(mtime);
   if (!noActions) {
-    let acts = row.querySelector('.fb-act');
-    for (let [cls, attr, title, glyph] of [
-        ['fb-ren', 'data-fb-ren', 'Rename', 'pencil'],
-        ['fb-del', 'data-fb-del', 'Delete', 'close']]) {
-      let b = document.createElement('button');
-      b.type = 'button'; b.className = cls;
-      b.setAttribute(attr, '');
-      b.title = title;
-      b.setAttribute('aria-label', title + ' ' + name);
-      b.appendChild(icEl(glyph));
-      acts.appendChild(b);
-    }
+    row.querySelector('.fb-ren').setAttribute('aria-label', 'Rename ' + name);
+    row.querySelector('.fb-del').setAttribute('aria-label', 'Delete ' + name);
   }
   let ck = row.querySelector('.fb-ck');
   if (ck) {
@@ -9693,6 +9799,12 @@ function fbVisibleRows() {
 function syncFbSel() {
   let list = $('fbList'), bar = $('fbSel');
   if (!list || !bar) return;
+  // A fresh listing or an unselected filter change has no row state
+  // to reconcile. Clearing a previous selection still repaints it.
+  if (!_fbSel.size && !list.classList.contains('has-sel')) {
+    bar.classList.add('h');
+    return;
+  }
   // Drop names that are no longer on screen (filtered out, or gone from
   // the listing) - acting on them would act on something unseen.
   let onScreen = new Set(fbVisibleRows().map(r => r.dataset.name));
@@ -9810,51 +9922,44 @@ function fbAskBulkDelete() {
   bar.classList.remove('h');
 }
 
-function fbBulkDelete(items) {
+async function fbBulkDelete(items) {
   let p = fbSessionForAction();
   if (!p) return;
   let sid = p.sid;
   $('fbSelActs').innerHTML = '';
-  let done = 0, failed = [];
-  let step = () => {
-    if (done >= items.length) return Promise.resolve();
-    let it = items[done];
-    $('fbSelN').textContent = 'Deleting ' + (done + 1) + '/' + items.length +
-                              ' — ' + it.name;
-    return api('rm', {body: {session_id: sid, path: it.path}})
-      .then(r => {
-        if (r && r.error) {
-          // The side-channel rate limit is the one failure that makes
-          // continuing pointless: stop and say so.
-          if (r.code === 'rate_limited' || /rate.?limit/i.test(r.error)) {
-            throw new Error('rate_limited');
-          }
-          failed.push(it.name + ': ' + r.error);
-        }
-        done++;
-        return step();
-      });
-  };
-  step()
-    .catch(e => {
-      if (e && e.message === 'rate_limited') {
-        showToast('Too many requests — deleted ' + done + ' of ' + items.length +
-                  ', try the rest in a moment.', 'warn');
-      } else {
-        failed.push(e && e.message ? e.message : 'error');
+  let deleted = 0, failed = [], stopReason = '';
+  for (let i = 0; i < items.length; i++) {
+    let it = items[i];
+    $('fbSelN').textContent = 'Deleting ' + (i + 1) + '/' + items.length + ' - ' + it.name;
+    try {
+      let r = await api('rm', {body: {session_id: sid, path: it.path}});
+      if (r && (r.code === 'rate_limited' || r._status === 429 || /rate.?limit/i.test(r.error || ''))) {
+        stopReason = 'Too many requests - deleted ' + deleted + ' of ' + items.length +
+          '. Try the remaining items in a moment.';
+        break;
       }
-    })
-    .then(() => {
-      let ok = done - failed.length;
-      if (failed.length) {
-        showToast('Deleted ' + ok + ' of ' + items.length + ' — ' + failed[0] +
-                  (failed.length > 1 ? ' (+' + (failed.length - 1) + ' more)' : ''), 'err');
-      } else if (ok) {
-        showToast('Deleted ' + ok + (ok === 1 ? ' item' : ' items'), 'ok');
+      if (!r || r._status >= 500 || (r.ok !== true && !r.error)) {
+        throw new Error((r && r.error) || '');
       }
-      fbClearSel();
-      reloadFbDir();
-    });
+      if (r.error) failed.push(it.name + ': ' + r.error);
+      else deleted++;
+    } catch (e) {
+      stopReason = 'Deletion outcome unknown for ' + it.name + '. Check the folder.' +
+        (e && e.message ? ' (' + e.message + ')' : '');
+      break;
+    }
+  }
+  if (failed.length || stopReason) {
+    let details = failed.length ? failed[0] +
+      (failed.length > 1 ? ' (+' + (failed.length - 1) + ' more)' : '') : '';
+    let summary = stopReason.startsWith('Too many requests') ? stopReason :
+      'Deleted ' + deleted + ' of ' + items.length + '. ' + stopReason;
+    showToast([summary.trim(), details].filter(Boolean).join(' '), failed.length ? 'err' : 'warn');
+  } else {
+    showToast('Deleted ' + deleted + (deleted === 1 ? ' item' : ' items'), 'ok');
+  }
+  fbClearSel();
+  reloadFbDir();
 }
 
 // ── Bulk download ───────────────────────────────────────────────────
@@ -9873,13 +9978,16 @@ function fbBulkDownload() {
   let step = () => {
     if (done >= items.length || stopped) return Promise.resolve();
     let it = items[done];
-    if (panes[id] !== p || p.sid !== sid) { stopped = it.name; return Promise.resolve(); }
+    if (panes[id] !== p || p.sid !== sid) {
+      stopped = it.name + ' (session changed)';
+      return Promise.resolve();
+    }
     $('fbSelN').textContent = 'Downloading ' + (done + 1) + '/' + items.length +
                               ' — ' + it.name;
     // startFastDownload resolves once the pane's slot is free again; a
     // short settle keeps the queue moving instead of showing each
     // "Download complete" for two seconds.
-    return startFastDownload(id, it.path, {settleDelay: 250, unverified: () => { unverified++; }})
+    return startFastDownload(id, it.path, {bulk: true, settleDelay: 250, unverified: () => { unverified++; }})
       .then(ok => {
         if (!ok) { stopped = it.name; return; }
         done++;
@@ -9920,12 +10028,20 @@ function fbUploadHere() {
   let why = fbUploadBlocker();
   if (why) { showToast(why, 'warn'); return; }
   let inp = $('fbUploadInput');
-  if (inp) inp.click();
+  if (inp) {
+    inp.uploadSid = _fbListedSid;
+    inp.uploadDir = _fbCurPath;
+    inp.click();
+  }
 }
 
 function fbHandleUpload(input) {
   let files = Array.prototype.slice.call(input.files || []);
   input.value = '';
+  if (input.uploadSid && (input.uploadSid !== _fbListedSid || input.uploadDir !== _fbCurPath)) {
+    showToast('Session or folder changed. Choose the files again.', 'warn');
+    return;
+  }
   fbStartUpload(files);
 }
 
@@ -9955,8 +10071,10 @@ function paintFbXfer(p) {
   let mine = el.querySelector('.fb-xfer-bar');
   mine.style.width = bar.style.width;
   mine.style.background = bar.style.background || '';
-  el.querySelector('.fb-xfer-text').textContent =
-    src.querySelector('.upload-progress-text').textContent;
+  let text = el.querySelector('.fb-xfer-text');
+  let status = src.querySelector('.upload-progress-text');
+  text.textContent = status.textContent;
+  text.title = status.title;
   el.classList.remove('h');
 }
 

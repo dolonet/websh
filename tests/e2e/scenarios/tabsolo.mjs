@@ -137,10 +137,13 @@ export async function run({ b, t }) {
       t.ok(!!seen && seen.cancel, 'with a visible cancel button');
       t.ok(await barH(A) === 0, 'the pane bar stays hidden during the upload');
       await b.network({});
-      const done = await until(async () => { const p = await prog(); return !!p && /Saved|complete|failed/i.test(p.text); }, 30000, 100);
+      const done = await until(async () => { const p = await prog(); return !!p && /Saved|failed/i.test(p.text); }, 30000, 100);
       const p = await prog();
-      t.ok(done >= 0 && /Saved|complete/i.test(p ? p.text : ''), `upload finished: ${J(p && p.text)}`);
+      t.ok(done >= 0 && /Saved/i.test(p ? p.text : ''), `upload finished: ${J(p && p.text)}`);
       const remote = path.join(os.homedir(), name);
+      if (cfg.host === '127.0.0.1') {
+        t.ok(await until(() => fs.existsSync(remote), 10000) >= 0, 'placement reaches the local SSH target');
+      }
       if (fs.existsSync(remote)) {
         const got = createHash('sha256').update(fs.readFileSync(remote)).digest('hex');
         t.ok(got === digest, 'the file on the target is identical');

@@ -55,11 +55,11 @@ async function uploadOne(b, t, i, name, size, what) {
   await b.ev(`(() => { const p = Object.values(panes)[${i}]; handleUpload(p.id, { files: [window._f], value: '' }); return 1; })()`);
   const banner = () => b.ev(`(() => { const p = Object.values(panes)[${i}];
     const e = p.el.querySelector('[data-upload-progress] .upload-progress-text'); return e ? e.textContent : ''; })()`);
-  const done = await until(async () => /Saved to|Upload complete|Upload failed/.test(await banner()), 90000);
+  const done = await until(async () => /Saved to|Upload failed/.test(await banner()), 90000);
   const text = await banner();
-  t.ok(done >= 0 && /Saved to|Upload complete/.test(text), `${what}: upload finished (${JSON.stringify(text)})`);
+  t.ok(done >= 0 && /Saved to/.test(text), `${what}: upload finished (${JSON.stringify(text)})`);
   const dest = ((text.match(/Saved to (\S+)/) || [])[1] || path.join(os.homedir(), name)).replace(/^~(?=\/)/, os.homedir());
-  if (fs.existsSync(dest)) {
+  if (await until(() => fs.existsSync(dest), 10000) >= 0) {
     const got = createHash('sha256').update(fs.readFileSync(dest)).digest('hex');
     t.ok(fs.statSync(dest).size === size && got === digest, `${what}: sha256 on disk equals the file in the browser (${fs.statSync(dest).size} bytes)`);
     fs.unlinkSync(dest);
