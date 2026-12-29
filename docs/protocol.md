@@ -87,6 +87,24 @@ the normal `SESSION_TIMEOUT` period measured from completion. Reading it
 does not extend this period. At most `MAX_SESSIONS + MAX_BG_SESSIONS`
 completed sessions are retained, with the oldest evicted first.
 
+### POST /api/connect_pinned
+Servers advertising `host_key_pin: true` in config support this action
+with the same fields as `connect` and a required
+`host_key_pin` string. Send an empty string for first use, or the confirmed
+OpenSSH public host key (algorithm, space, base64). If confirmation is
+required the server closes that SSH attempt and returns HTTP 409 with
+`code: "host_key_confirmation"`, `host`, `port`, `key` and the OpenSSH
+`fingerprint`. The client checks the host, port and SHA256 fingerprint.
+By default it accepts the first key automatically. **Confirm first SSH
+host key** in Options enables a prompt on first use. Replacing a stored
+key always requires explicit confirmation. Retry `connect_pinned` once
+with the exact accepted key. A negotiated successful response includes
+`host_key_policy: "browser"` for a pinned handshake or `"operator"` for
+an operator-managed policy. The client stores a browser pin only after
+the pinned handshake succeeds. Older servers reject the pinned action
+before starting SSH. A failed pinned attempt never retries via the
+original `connect` action, which retains legacy behaviour.
+
 ### POST /api/input
 Body: `session_id`, `data` (UTF-8 keystrokes). Reply:
 `{"ok": bool, "alive": bool, "cursor": int}`. `cursor` is the offset of

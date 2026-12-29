@@ -81,6 +81,36 @@ from collections import OrderedDict
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from threading import Thread, Lock, RLock, Event, BoundedSemaphore
 
+
+def _host_key_callback(directory, policy, reason, algorithm, public_key):
+    """OpenSSH invokes this locally, before user authentication."""
+    with open(os.path.join(directory, "approved"), encoding="ascii") as f:
+        approved = f.read()
+    if reason == "ORDER":
+        if approved and policy == "browser":
+            print("* " + approved)  # prefer the algorithm already pinned
+        return 0
+    if reason not in ("HOSTNAME", "ADDRESS"):
+        return 1
+    offered = algorithm + " " + public_key
+    # Publish complete bytes in one step for the HTTP worker.
+    with open(os.path.join(directory, "next"), "w", encoding="ascii") as f:
+        f.write(offered)
+    matched = bool(approved and approved == offered)
+    os.replace(os.path.join(directory, "next"),
+               os.path.join(directory, "accepted" if matched else "offered"))
+    if not matched:
+        return 1
+    if policy == "browser":
+        print("* " + approved)
+    return 0
+
+
+# Keep this helper in the normal four-file installation. Its arguments
+# are produced by OpenSSH and contain only the peer's PUBLIC host key.
+if __name__ == "__main__" and sys.argv[1:2] == ["--ssh-host-key"]:
+    sys.exit(_host_key_callback(*sys.argv[2:]))
+
 try:
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
     from cryptography.exceptions import InvalidTag
@@ -2048,6 +2078,7 @@ def config_public():
         "version": __version__,
         "proto": PROTO_VERSION,
         "vault_enabled": _vault_available(),
+        "host_key_pin": True,
         # The client sends files in pieces (?offset=) only to a server
         # that appends them; an older one would overwrite the file with
         # each piece.
@@ -2391,6 +2422,100 @@ def _sh_b64(var, b64):
             '{v}=${{{v}%x}}'.format(v=var, b=b64))
 
 
+def _host_key_fingerprint(key):
+    if not isinstance(key, str) or len(key) > 16384:
+        raise ValueError("invalid SSH public host key")
+    algorithm, sep, encoded = key.partition(" ")
+    if not sep or not re.fullmatch(r"[a-zA-Z0-9@._+-]{1,128}", algorithm):
+        raise ValueError("invalid SSH public host key")
+    data = base64.b64decode(encoded, validate=True)
+    name = algorithm.encode("ascii")
+    if not data.startswith(struct.pack(">I", len(name)) + name) or len(data) <= 4 + len(name):
+        raise ValueError("invalid SSH public host key")
+    return "SHA256:" + base64.b64encode(hashlib.sha256(data).digest()).decode().rstrip("=")
+
+
+_HOST_TRUST_OPTIONS = {"stricthostkeychecking", "userknownhostsfile", "globalknownhostsfile",
+                       "verifyhostkeydns", "checkhostip"}
+
+
+def _host_trust_policy(host, port, username, options):
+    """Preserve OpenSSH trust sources. For browser-only pins, narrow the
+    session's private options to the configured plain host keys.
+    """
+    # -G expands the effective ssh_config including Host/Match blocks,
+    # without making an SSH connection or supplying any credentials.
+    args = ["ssh", "-G", "-p", str(port), "-l", username]
+    for k, v in options.items():
+        args.extend(["-o", "{}={}".format(k, v)])
+    args.extend(["--", host])
+    result = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                            stdin=subprocess.DEVNULL, timeout=5, check=True)
+    config = dict(line.split(" ", 1) for line in result.stdout.decode().splitlines()
+                  if " " in line)
+    strict = config.get("stricthostkeychecking", "ask")
+    if config.get("knownhostscommand", "none") != "none":
+        return "external", strict
+    # Disabling native checks or selecting an empty known_hosts file
+    # supplies no independent verification. Require the browser pin
+    # while leaving the operator's explicit options in place.
+    # Even in permissive mode a CA can be configured. Retain all
+    # algorithms there, while still requiring the browser check.
+    managed = ("browser" if strict in ("no", "false", "off") else "operator", strict)
+    if (any((k.lower() in ("userknownhostsfile", "globalknownhostsfile")
+             and str(v).strip() not in ("none", "/dev/null"))
+            or (k.lower() == "stricthostkeychecking" and str(v).lower() == "ask")
+            for k, v in options.items())
+            or config.get("verifyhostkeydns", "false") not in ("false", "no")
+            or config.get("checkhostip", "no") not in ("false", "no")
+            or config.get("stricthostkeychecking") in ("true", "yes", "accept-new")):
+        return managed
+    hostname = config.get("hostname", host)
+    # A host CA may be listed without the non-default port. Check both
+    # forms, respecting HostKeyAlias when it replaces the lookup name.
+    lookups = [config.get("hostkeyalias") or hostname]
+    if port != 22 and not config.get("hostkeyalias"):
+        lookups.insert(0, "[{}]:{}".format(hostname, port))
+    for setting in ("globalknownhostsfile", "userknownhostsfile"):
+        for filename in config.get(setting, "").split():
+            if filename in ("none", "/dev/null"):
+                continue
+            filename = os.path.expanduser(filename)
+            if "%" in filename or "$" in filename:
+                return managed  # let OpenSSH resolve its own tokens
+            if not os.path.exists(filename):
+                continue
+            for index, lookup in enumerate(lookups):
+                check = subprocess.run(["ssh-keygen", "-F", lookup, "-f", filename],
+                                       stdout=subprocess.PIPE if index else subprocess.DEVNULL,
+                                       stderr=subprocess.DEVNULL, timeout=3)
+                if check.returncode == 1:  # no matching entries
+                    continue
+                if not index or check.returncode != 0:  # exact match or lookup error
+                    return managed
+                # A plain key for port 22 must not select operator trust
+                # for an independent port. Only host-wide CA and revocation
+                # entries count in this second, unqualified lookup.
+                if re.search(rb"(?m)^[ \t]*@(?:cert-authority|revoked)[ \t]", check.stdout):
+                    return managed
+
+    # Without a trusted CA, OpenSSH retries certificate verification
+    # against the plain host key. A pin for the certificate cannot match
+    # that key. Negotiate the plain key from the start, preserving the
+    # effective order and restrictions of the profile and ssh_config.
+    # A command-line "-*-cert-*" would instead reset the list to defaults.
+    algorithms = config.get("hostkeyalgorithms", "").split(",")
+    plain = [a for a in algorithms if a and "-cert-" not in a]
+    if not plain:
+        raise ValueError("No plain SSH host key is permitted. Configure a trusted host CA.")
+    if plain != algorithms:
+        for name in list(options):
+            if name.lower() == "hostkeyalgorithms":
+                del options[name]
+        options["HostKeyAlgorithms"] = ",".join(plain)
+    return "browser", "yes"
+
+
 class SSHSession(object):
     """Manages a single SSH connection via PTY subprocess."""
 
@@ -2422,7 +2547,7 @@ class SSHSession(object):
     def __init__(self, session_id, host, port, username, password, cols, rows,
                  key=None, ssh_options=None, is_background=False,
                  persistent=False, slot_id=None, tmux_cmd="tmux",
-                 tmux_options=None, client_ip=None):
+                 tmux_options=None, client_ip=None, host_key_pin=None):
         self.id = session_id
         # Source IP that opened this session — kept here only so the
         # MAX_SESSIONS_PER_IP gate can iterate the registry and count.
@@ -2528,10 +2653,33 @@ class SSHSession(object):
             tempfile.gettempdir(),
             "websh-mux-{}.sock".format(self.id.replace("-", "")[:16]))
 
+        self._host_key_dir = None
+        self.host_key_policy = None
         try:
+            if host_key_pin is not None:
+                policy, native_strict = _host_trust_policy(host, port, username, self._ssh_options)
+                if policy == "external" and host_key_pin:
+                    raise ValueError("This saved pin cannot be combined with the operator's "
+                                     "KnownHostsCommand. Contact the SSH administrator.")
+                self.host_key_policy = "browser" if policy == "browser" or host_key_pin else "operator"
+                if self.host_key_policy == "browser":
+                    self._host_key_dir = tempfile.TemporaryDirectory(prefix="websh-host-key-")
+                    self._host_key_native = policy != "browser"
+                    with open(os.path.join(self._host_key_dir.name, "approved"),
+                              "w", encoding="ascii") as f:
+                        f.write(host_key_pin)
+                # KnownHostsCommand must accept the offered key before
+                # OpenSSH can proceed, independently of native strictness.
+                if not any(k.lower() == "stricthostkeychecking" for k in self._ssh_options):
+                    self._ssh_options["StrictHostKeyChecking"] = (
+                        native_strict if native_strict in ("ask", "accept-new") else "yes")
             if key:
                 self._key_file = self._write_key(key)
             self._spawn(host, port, username, cols, rows)
+            # A rejected first key can terminate SSH before the handler
+            # reads its offer. Keep the files until that read completes,
+            # even if the reader releases the rest of the session first.
+            self._host_key_pending = self._host_key_dir is not None
             self._reader = Thread(target=self._run_reader, daemon=True)
             self._reader.start()
         except BaseException:
@@ -2542,8 +2690,52 @@ class SSHSession(object):
             # failed to start, close() also reaps the spawned child.
             if self.pid is None:
                 self._child_reaped = True
+            self._host_key_pending = False
             self.close()
             raise
+
+    def host_key_offer(self):
+        try:
+            return self._read_host_key_offer()
+        finally:
+            self._release_host_key_dir(offer_read=True)
+
+    def _release_host_key_dir(self, *, offer_read=False):
+        with self._write_lock:
+            if offer_read:
+                self._host_key_pending = False
+            directory = getattr(self, "_host_key_dir", None)
+            if directory is None or self.alive or self._host_key_pending:
+                return
+            self._host_key_dir = None
+        directory.cleanup()
+
+    def _read_host_key_offer(self):
+        directory = getattr(self, "_host_key_dir", None)
+        if directory is None:
+            return None     # ordinary session or operator-managed trust
+        path = os.path.join(directory.name, "offered")
+        accepted = os.path.join(directory.name, "accepted")
+        deadline = time.monotonic() + 12
+        while True:
+            if os.path.isfile(accepted):
+                return None
+            try:
+                with open(path, encoding="ascii") as f:
+                    offered = f.read(16385)
+                fingerprint = _host_key_fingerprint(offered)
+                return {"error": "Confirm the SSH host key before connecting",
+                        "code": "host_key_confirmation", "host": self._host,
+                        "port": self._port, "key": offered, "fingerprint": fingerprint}
+            except FileNotFoundError:
+                if not self.alive or time.monotonic() >= deadline:
+                    message = ("SSH host key verification failed before authentication. "
+                               "Check the host and port and use OpenSSH 8.5 or newer.")
+                    if any(k.lower() == "proxyjump" and str(v).lower() != "none"
+                           for k, v in self._ssh_options.items()):
+                        message += " ProxyJump requires a bastion that can sign in without prompts."
+                    raise ValueError(message)
+                time.sleep(0.025)
 
     @staticmethod
     def _write_key(key_data):
@@ -2586,6 +2778,14 @@ class SSHSession(object):
             "-p", str(port),
             "-l", username,
         ]
+        if getattr(self, "_host_key_dir", None):
+            # argv_split in OpenSSH handles quoting before expanding %K.
+            # Escape literal percent in installation paths as well.
+            helper = " ".join(shlex.quote(x.replace("%", "%%")) for x in
+                              (sys.executable, os.path.abspath(__file__), "--ssh-host-key",
+                               self._host_key_dir.name, "operator" if self._host_key_native else "browser"))
+            ssh_cmd.extend(["-o", "KnownHostsCommand=" + helper + " %I %t %K",
+                            "-o", "UpdateHostKeys=no"])
 
         defaults = [
             ("StrictHostKeyChecking", "no"),
@@ -2855,7 +3055,9 @@ class SSHSession(object):
                     self._record("o", data)
 
                     # Auto-type password on prompt (accumulate to handle split reads)
-                    if self._password and not self._password_sent:
+                    key_dir = getattr(self, "_host_key_dir", None)
+                    if (self._password and not self._password_sent
+                            and (not key_dir or os.path.isfile(os.path.join(key_dir.name, "accepted")))):
                         self._pw_buf += data
                         if len(self._pw_buf) > 256:
                             self._pw_buf = self._pw_buf[-256:]
@@ -4437,6 +4639,7 @@ class SSHSession(object):
         # issues the kill sequence (avoids a SIGKILL landing on a recycled
         # pid if both ran concurrently).
         self._reap_child()
+        self._release_host_key_dir()
         if key:
             try:
                 os.unlink(key)
@@ -5144,6 +5347,7 @@ class Handler(BaseHTTPRequestHandler):
 
     _POST_ROUTES = {
         "connect":         "_connect",
+        "connect_pinned":  "_connect_pinned",
         "input":           "_input",
         "output_many":     "_output_many",
         "resize":          "_resize",
@@ -5699,7 +5903,10 @@ class Handler(BaseHTTPRequestHandler):
 
     # ── Connect ─────────────────────────────────────────────────────
 
-    def _connect(self):
+    def _connect_pinned(self):
+        self._connect(require_pin=True)
+
+    def _connect(self, require_pin=False):
         # Rate limit by IP
         ip = self._client_ip()
         t0 = time.time()
@@ -5716,6 +5923,13 @@ class Handler(BaseHTTPRequestHandler):
         cols = clamp(body.get("cols"), MIN_COLS, MAX_COLS, 80)
         rows = clamp(body.get("rows"), MIN_ROWS, MAX_ROWS, 24)
         is_bg = bool(body.get("background", False))
+        host_key_pin = body.get("host_key_pin")
+        if (require_pin or "host_key_pin" in body) and host_key_pin != "":
+            try:
+                _host_key_fingerprint(host_key_pin)
+            except (ValueError, TypeError):
+                self._json({"error": "invalid SSH public host key"}, 400)
+                return
 
         # Persistent session flags. `resume_slot_id` implies persistent=true and
         # reuses the existing tmux session on the target. `slot_id` + persistent
@@ -5948,6 +6162,11 @@ class Handler(BaseHTTPRequestHandler):
                 # merge client options: SSH option names are case-insensitive
                 # and the first occurrence of several options wins.
                 ssh_options = profile.get("ssh_options", {})
+            elif is_saved and host_key_pin is not None:
+                # A card cannot opt out of host verification. Only an
+                # authorized Prompt profile can supply trust settings.
+                ssh_options = {k: v for k, v in ssh_options.items()
+                               if k.lower() not in _HOST_TRUST_OPTIONS}
 
         # Check session limits and reserve a counted slot atomically.
         # Per-IP cap (if enabled) runs first so a single abuser cannot
@@ -6021,7 +6240,16 @@ class Handler(BaseHTTPRequestHandler):
                 tmux_cmd=tmux_cmd,
                 tmux_options=tmux_options,
                 client_ip=ip,
+                **({"host_key_pin": host_key_pin} if host_key_pin is not None else {})
             )
+            if host_key_pin is not None:
+                offer = session.host_key_offer()
+                if offer:
+                    with sessions_lock:
+                        sessions.pop(sid, None)
+                    session.close()
+                    self._json(offer, 409)
+                    return
             # Identity stamp for header-trust auth: every session
             # endpoint compares this against the request's identity.
             # Empty when the feature is off (and never compared then).
@@ -6059,6 +6287,7 @@ class Handler(BaseHTTPRequestHandler):
                    if persistent and isinstance(getattr(session, "tmux_attach", None), str) else {}),
                 "slot_id": slot_id,
                 "tmux_cmd": session.tmux_cmd,
+                **({"host_key_policy": session.host_key_policy} if host_key_pin is not None else {})
             })
         except Exception as e:
             # Spawn failed before the swap. Pop the placeholder so it

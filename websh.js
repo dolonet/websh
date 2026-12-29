@@ -206,6 +206,135 @@ function sealedMismatchAnswer(trust) {
   if (r) r(!!trust);
 }
 
+let sshHostDialogs = [], sshHostTrap = null;
+function showNextSshHostKey() {
+  let q = sshHostDialogs[0];
+  if (!q) return;
+  if (!sshHostTrap) sshHostTrap = makeModalTrap('sshHostKeyOv', () => answerSshHostKey(false));
+  $('sshHostTitle').textContent = q.previous ? 'SSH host key has changed' : 'Confirm SSH host key';
+  $('sshHostAddress').textContent = q.host + ' (port ' + q.port + ')';
+  $('sshHostPrevious').textContent = q.previous ? 'Previously trusted: ' + q.previous : '';
+  $('sshHostCurrent').textContent = 'Presented key: ' + q.current;
+  sshHostTrap.open(() => $('sshHostCancel'));
+}
+function answerSshHostKey(trust) {
+  if (sshHostDialogs.length) sshHostDialogs[0].finish(trust);
+}
+function askSshHostKey(host, port, previous, current, signal) {
+  return new Promise(resolve => {
+    if (signal.aborted || !$('sshHostKeyOv')) { resolve(false); return; }
+    let item = {host, port, previous, current};
+    let abort = () => item.finish(false);
+    item.finish = trust => {
+      let i = sshHostDialogs.indexOf(item);
+      if (i < 0) return;
+      sshHostDialogs.splice(i, 1);
+      signal.removeEventListener('abort', abort);
+      if (i === 0) { sshHostTrap.close(); showNextSshHostKey(); }
+      resolve(trust);
+    };
+    signal.addEventListener('abort', abort, {once: true});
+    sshHostDialogs.push(item);
+    if (sshHostDialogs.length === 1) showNextSshHostKey();
+  });
+}
+
+// Compare and publish the accepted pin in one transaction shared by all tabs.
+// A stale confirmation cannot replace a newer decision, even after A -> B -> A.
+async function commitSshHostKey(slot, previous, key, fingerprint, signal) {
+  let db = await _idbOpen();
+  return new Promise((resolve, reject) => {
+    let tx = db.transaction(IDB_STORE, 'readwrite'), store = tx.objectStore(IDB_STORE);
+    let cancel = () => { try { tx.abort(); } catch (e) {} };
+    signal.addEventListener('abort', cancel, {once: true});
+    let finish = () => { signal.removeEventListener('abort', cancel); db.close(); };
+    let id = _idbScopedKey(slot), request = store.get(id), ok = false;
+    request.onsuccess = () => {
+      if (signal.aborted) return;
+      let current = request.result;
+      if ((current && current.version) !== (previous && previous.version)) {
+        // Concurrent windows can confirm the same first key or the
+        // same rotation. Share only the very next revision. Any later
+        // change invalidates this decision, even if the key came back.
+        let next = previous ? previous.version + 1 : 1;
+        ok = current && current.version === next &&
+             current.key === key && current.fingerprint === fingerprint;
+        return;
+      }
+      if (!current || current.key !== key) {
+        store.put({key, fingerprint, version: (current ? current.version : 0) + 1}, id);
+      }
+      ok = true;
+    };
+    tx.oncomplete = () => { finish(); resolve(ok && !signal.aborted); };
+    tx.onabort = () => { finish(); reject(tx.error || new Error('SSH host key storage failed')); };
+  });
+}
+
+async function connectWithHostKey(body, host, port, saved, signal) {
+  if (signal.aborted) return {error: 'SSH connection cancelled.'};
+  // Free-form connects don't require working browser storage. A saved
+  // pane retains its verification requirement across refresh/reconnect.
+  if (!saved) return api('connect', {body: body});
+  host = String(host || '').trim().toLowerCase();
+  port = Number(port) || 22;
+  let slot = 'ssh-host-key:' + JSON.stringify([host, port]);
+  let previous;
+  try { previous = await _idbGet(slot); }
+  catch (e) { return {error: 'Cannot read trusted SSH host keys in this browser.'}; }
+  if (signal.aborted) return {error: 'SSH connection cancelled.'};
+  if (!serverConfig || !serverConfig.host_key_pin) {
+    if (previous || settings.confirmSshHostKey) {
+      return {error: 'This server cannot verify the saved SSH host key.'};
+    }
+    return api('connect', {body: body});     // older backend, no recorded pin
+  }
+  if (previous && (!previous.key || !previous.fingerprint || !previous.version)) {
+    return {error: 'The saved SSH host key is unreadable.'};
+  }
+  // An older server receiving a request after a rollback rejects this
+  // action before spawning ssh, even if our config still advertises it.
+  let send = pin => api('connect_pinned', {body: Object.assign({}, body, {host_key_pin: pin})});
+  let key = previous && previous.key, fingerprint = previous && previous.fingerprint;
+  let reply = await send(key || '');
+  if (reply && reply.code === 'host_key_confirmation') {
+    if (signal.aborted || String(reply.host).toLowerCase() !== host || Number(reply.port) !== port) {
+      return {error: 'SSH host key confirmation does not match this connection.'};
+    }
+    let bits = String(reply.key).split(' ');
+    if (bits.length !== 2 || !bits[1]) return {error: 'Invalid SSH host key.'};
+    if (typeof crypto === 'undefined' || !crypto.subtle) {
+      return {error: 'Checking the SSH host key requires Web Crypto. Open websh over HTTPS.'};
+    }
+    let hash = await crypto.subtle.digest('SHA-256', _b64dec(bits[1]));
+    fingerprint = 'SHA256:' + _b64enc(new Uint8Array(hash)).replace(/=+$/, '');
+    if (fingerprint !== reply.fingerprint) return {error: 'SSH host fingerprint does not match its public key.'};
+    // Only the first-use prompt is optional. Still retry with the exact
+    // offered key and publish it only after the pinned handshake succeeds.
+    let ask = previous || settings.confirmSshHostKey;
+    if ((ask && !await askSshHostKey(host, port, previous && previous.fingerprint, fingerprint, signal)) ||
+        signal.aborted) {
+      return {error: 'SSH host key confirmation cancelled.'};
+    }
+    key = reply.key;
+    reply = await send(key);
+  }
+  if (reply && reply.session_id && !reply.auth_failed && reply.alive !== false) {
+    let error = 'SSH host key verification was not confirmed.';
+    try {
+      // A previously pinned host requires both its stored key and any
+      // new operator policy. Only new unpinned cards may delegate trust.
+      if (!signal.aborted && ((!key && reply.host_key_policy === 'operator') ||
+          (key && reply.host_key_policy === 'browser' &&
+           await commitSshHostKey(slot, previous, key, fingerprint, signal)))) return reply;
+      if (key && reply.host_key_policy === 'browser') error = 'SSH host key approval changed. Reconnect to verify it.';
+    } catch (e) { error = 'Could not persist the SSH host key confirmation.'; }
+    api('disconnect', {body: {session_id: reply.session_id}}).catch(() => {});
+    return {error};
+  }
+  return reply;
+}
+
 // Handshake: ephemeral ECDH, the reply's signature checked with the
 // identity key it carries, that key checked against the pin - all
 // before the channel is used for anything.
@@ -914,6 +1043,8 @@ const DEFAULT_SETTINGS = {
   fbShowHidden: false,
   // Ctrl+V pastes instead of sending ^V. See _ctrlVShouldPaste().
   ctrlVPaste: true,
+  // Saved SSH hosts only. Changes to a stored key always need confirmation.
+  confirmSshHostKey: false,
   // "Encrypt traffic inside websh" (see "Sealed channel"). Off: every
   // request is exactly what it was before the option existed.
   sealed: false
@@ -3353,6 +3484,7 @@ function _destroyPane(id, terminate) {
   // and so should its plaintext SSH credentials. Vault panes have no
   // entry here; the call is a no-op for them.
   _deletePaneSecret(p.secretId);
+  if (p.sshHostAttempt) p.sshHostAttempt.abort();
   // Cancel active transfers
   if (p.upload) { p.upload.cancelled = true; closeUploadSession(p.upload); }
   if (p.download) { p.download.cancelled = true; if (p.download.abort) p.download.abort(); }
@@ -3685,6 +3817,7 @@ function paneRecord(p) {
     cols:       p.term.cols,
     rows:       p.term.rows,
   };
+  if (p.sshHostRequired) rec.ssh_host_required = true;
   if (p.conn_id) {
     rec.via = 'vault';
     rec.conn_id = p.conn_id;
@@ -4323,6 +4456,7 @@ function endSession(p, o) {
   let sid = p.sid;
   closeStream(p);
   abortPoll(p);
+  if (p.sshHostAttempt) p.sshHostAttempt.abort();
   p.outGen = (p.outGen || 0) + 1;      // any loop still in flight is stale
   // Only disappearance of the websh session permits automatic
   // re-attachment with pending input. A remote exit, failed login or
@@ -5953,6 +6087,9 @@ async function connectPane(p, opts) {
                 ', ignoring duplicate');
     return;
   }
+  if (p.sshHostAttempt) p.sshHostAttempt.abort();
+  let attempt = p.sshHostAttempt = new AbortController();
+  if (opts.sshHostRequired !== undefined) p.sshHostRequired = opts.sshHostRequired;
   p.label = opts.label || '';
   if (opts.host !== undefined) p.host = opts.host || '';
   if (opts.port !== undefined) p.port = opts.port || 22;
@@ -6011,6 +6148,7 @@ async function connectPane(p, opts) {
       key = await ensureVaultKeyIfPresent();
     } catch (e) { /* IDB broken — treat as missing */ }
     if (!vault_id_b32 || !key) {
+      if (attempt.signal.aborted) return;
       p.connecting = false;
       showReconnectBar(p, 'no_vault_key');
       showToast('Saved pane "' + (p.label || (p.user + '@' + p.host)) +
@@ -6019,6 +6157,7 @@ async function connectPane(p, opts) {
       updatePaneBadge(p);
       return;
     }
+    if (attempt.signal.aborted) return;
     rec.vault_id = vault_id_b32;
     // key already in cache; pass it through so exportRawVaultKey doesn't
     // re-read IDB (which a wipe between our IfPresent guard and now
@@ -6029,6 +6168,7 @@ async function connectPane(p, opts) {
     try {
       rec.vault_key = await exportRawVaultKey(key);
     } catch (e) {
+      if (attempt.signal.aborted) return;
       p.connecting = false;
       showReconnectBar(p, 'no_vault_key');
       showToast('Could not export the vault key for "' +
@@ -6049,14 +6189,15 @@ async function connectPane(p, opts) {
   let body = buildConnectBody(rec, p.term.cols, p.term.rows);
   if (opts.resume && p.slotId) body.resume_slot_id = p.slotId;
 
-  api('connect', {body: body})
+  if (attempt.signal.aborted) return;
+  connectWithHostKey(body, p.host, p.port, p.sshHostRequired || p.conn_id || p.pendingSave, attempt.signal)
     .then(r => {
       // The pane may have been destroyed while /api/connect was in flight
       // (tab closed, vault sign-out teardown, rapid reconnect churn). Every
       // other async path guards on panes[p.id] === p; this one must too, or
       // it re-arms keepalive/output timers on a dead pane and — worse —
       // leaks the server PTY that connect just created. Reap the orphan.
-      if (panes[p.id] !== p || (body.vault_id && vaultEpoch !== _vaultSignOutEpoch)) {
+      if (panes[p.id] !== p || attempt.signal.aborted || (body.vault_id && vaultEpoch !== _vaultSignOutEpoch)) {
         if (r && r.session_id) {
           api('disconnect', {body: {session_id: r.session_id}}).catch(() => {});
         }
@@ -6139,7 +6280,7 @@ async function connectPane(p, opts) {
       // Mirror the .then guard above: if the pane was destroyed while the
       // request was in flight, it failed so there is no session to reap —
       // just bail rather than flashing a global error for a closed pane.
-      if (panes[p.id] !== p || (body.vault_id && vaultEpoch !== _vaultSignOutEpoch)) return;
+      if (panes[p.id] !== p || attempt.signal.aborted || (body.vault_id && vaultEpoch !== _vaultSignOutEpoch)) return;
       p.connecting = false;
       surfaceConnectError(p, 'Connection failed: ' + e.message, 'error');
       updatePaneBadge(p);
@@ -6274,7 +6415,7 @@ function runConnect(opts) {
     currentConnectRun.cancelled = true;
     cleanupRun(currentConnectRun);
   }
-  let run = { cancelled: false, connectSid: null, opts: opts };
+  let run = { cancelled: false, connectSid: null, opts: opts, hostAttempt: new AbortController() };
   currentConnectRun = run;
 
   hideErr();
@@ -6329,7 +6470,9 @@ function realConnect(opts, run) {
     return Promise.reject(new Error(PROFILE_CHANGED));
   }
   let body = buildConnectBody(rec, 80, 24);
-  return api('connect', {body: body}).then(r => {
+  if (!run.hostAttempt) run.hostAttempt = new AbortController();
+  return connectWithHostKey(body, rec.host, rec.port, opts.sshHostRequired || opts.conn_id || opts.saveEntry,
+                            run.hostAttempt.signal).then(r => {
     if (run.cancelled) {
       if (r && r.session_id) api('disconnect', {body: {session_id: r.session_id}}).catch(() => {});
       return null;
@@ -6396,6 +6539,7 @@ function finalizeSuccess(opts, result, run) {
   p.key = opts.key || '';
   p.keyPass = opts.keyPass || '';
   p.conn_id = opts.conn_id || null;
+  p.sshHostRequired = !!(opts.sshHostRequired || opts.conn_id || opts.saveEntry);
   _setPaneSecret(p);
   p.persistent = !!opts.persistent;
   p.slotId = result.slot_id || opts.slotId || null;
@@ -6437,6 +6581,7 @@ function finalizeSuccess(opts, result, run) {
 }
 
 function cleanupRun(run) {
+  if (run && run.hostAttempt) run.hostAttempt.abort();
   if (run && run.connectSid) {
     api('disconnect', {body: {session_id: run.connectSid}}).catch(() => {});
     run.connectSid = null;
@@ -6584,6 +6729,7 @@ let _connectBackdropGesture = null;
 function overlayDismissable() { return overlayMode === 'split' || overlayMode === 'tab'; }
 function showOverlay(){
   _connectBackdropGesture = null;
+  delete $('ov').dataset.sshSavedTarget;
   $('ov').classList.remove('h');
   $('btnCancel').classList.toggle('h', !overlayDismissable());
   hideErr();
@@ -7534,6 +7680,7 @@ async function connectSaved(c) {
     // selectPromptConnection call inside routing always sets 'pw').
     setAuthTab(useKey ? 'key' : 'pw');
     showOverlay();
+    $('ov').dataset.sshSavedTarget = JSON.stringify([String(c.host || '').toLowerCase(), Number(c.port) || 22]);
     setTimeout(() => {
       try { (useKey ? $('iKey') : $('iPw')).focus(); } catch(e){}
     }, 0);
@@ -7550,6 +7697,7 @@ async function connectSaved(c) {
     label: label,
     host: c.host, port: c.port || 22, user: c.user,
     connection: connName,
+    sshHostRequired: true,
     auth: c.key ? 'key' : 'pw',
     password: c.pass || '',
     key: c.key || '',
@@ -7631,6 +7779,7 @@ function doConnect() {
     label: label,
     host: host, port: port, user: username,
     connection: selectedPrompt ? selectedPrompt.name : null,
+    sshHostRequired: $('ov').dataset.sshSavedTarget === JSON.stringify([host.toLowerCase(), port]),
     auth: authMode,
     persistent: wantPersistent,
     slotId: null,
@@ -10644,6 +10793,7 @@ function openOptions(){
   $('optWeight').value = settings.fontWeight;
   $('optWeightVal').textContent = settings.fontWeight;
   let cv = $('optCtrlVPaste'); if (cv) cv.checked = !!settings.ctrlVPaste;
+  let hk = $('optConfirmSshHostKey'); if (hk) hk.checked = !!settings.confirmSshHostKey;
   let cc = $('optTmuxClipboard'); if (cc) cc.checked = !!settings.tmuxClipboard;
   let ch = $('optTmuxHistory'); if (ch) ch.value = settings.tmuxHistory;
   renderSealedState();
@@ -10794,6 +10944,10 @@ document.addEventListener('DOMContentLoaded', () => {
   });
   let sc = $('optSealed');
   if (sc) sc.addEventListener('change', () => setSealed(sc.checked));
+  let hk = $('optConfirmSshHostKey');
+  if (hk) hk.addEventListener('change', () => {
+    settings.confirmSshHostKey = hk.checked; saveSettings();
+  });
   let cc = $('optTmuxClipboard'), ch = $('optTmuxHistory');
   if (cc) cc.addEventListener('change', () => { settings.tmuxClipboard = cc.checked; saveSettings(); pushTmuxOptionsToActiveSessions(); });
   if (ch) ch.addEventListener('change', () => {
@@ -11199,6 +11353,7 @@ function tryRestoreSessions() {
       password: secrets && secrets.password, key: secrets && secrets.key,
       keyPass: secrets && secrets.key_pass, needsCredentials: missing, targetChanged: changed,
       conn_id: rec.conn_id,
+      sshHostRequired: !!rec.ssh_host_required,
       persistent: rec.persistent, slotId: rec.slot_id,
       tmuxCmd: rec.tmux_cmd || 'tmux',
       resume: !!rec.persistent
