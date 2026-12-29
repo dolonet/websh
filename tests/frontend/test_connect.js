@@ -3210,15 +3210,24 @@ test('reconnect-bar: one alarm, not two - the card is quiet unless it must not b
   // Every line websh writes into the terminal shares one form, so ours
   // are never mistaken for the remote's output - and a link that simply
   // dropped no longer shouts in bright red next to a red badge.
-  const notices = js.match(/term\.write\('\\r\\n\\x1b\[[^']*'/g) || [];
+  // The exit helper positions its own line after pending output drains.
+  const notices = js.match(/(?:term\.write\('\\r\\n|writeExitNotice\(p, ')\\x1b\[[^']*'/g) || [];
   ok(notices.length >= 4, 'terminal notices found (' + notices.length + ')');
   ok(notices.every(n => /\[websh: /.test(n)),
      'all of them are [websh: ...]; got ' + JSON.stringify(notices));
   ok(!/\\x1b\[91m/.test(js), 'none of them is bright red');
   ok(/\\x1b\[2m\[websh: connection lost\]/.test(js),
      'a dropped link is a dim note, not an error');
-  ok(/\\x1b\[31m\[websh: authentication failed\]/.test(js),
+  ok(/\\x1b\[2m\[websh: backend restarted, session lost\]/.test(js),
+     'a backend restart is a dim note');
+  ok(/writeExitNotice\(p, '\\x1b\[2m\[websh: connection closed\]/.test(js),
+     'normal closure stays dim');
+  ok(/writeExitNotice\(p, '\\x1b\[31m\[websh: authentication failed\]/.test(js),
      'a rejected password still reads as an error');
+  ok(/term\.write\('\\r\\n\\x1b\[2m\[websh: ' \+ r\.lost/.test(js),
+     'lost output is a dim note');
+  ok(/term\.write\('\\r\\n\\x1b\[31m\[websh: ' \+ msg/.test(js),
+     'a connection error stays red');
   ok(/\.xterm\{padding:4px 6px 2px/.test(css),
      'top padding keeps the first row and its cursor off the pane bar');
   ok(/\.reconnect-bar\.bare\{background:none;border:none;box-shadow:none/.test(css),
@@ -6748,6 +6757,25 @@ test('input: ok false drops a possible partial write and its queued suffix', asy
   await until(() => st.applied.endsWith('fresh') && !p.inputInFlight);
   ok(calls.join('|') === 'prefix |fresh', 'no retry or detached suffix; new input still works');
   cleanup(env);
+});
+
+test('input: a lost acknowledgement for a large paste reports uncertain delivery', async () => {
+  const env = await mkEnv([{action: 'config', response: {connections: []}}]);
+  const {win} = env;
+  try {
+    win.eval('INPUT_STALL_MS = 1');
+    const p = win.createPane(win.document.getElementById('panes'));
+    p.sid = 'slow-reply';
+    const st = inputServer(win, {delay: () => 1, reply: () => 'hang'});
+    const messages = [];
+    win.showErr = message => messages.push(message);
+    win.queueInput(p, 'x'.repeat(2048));
+    await until(() => messages.length, 1000);
+    const text = messages.join(' ');
+    ok(messages.length === 1 && /check|verify|inspect/i.test(text), 'asks user to inspect the terminal');
+    ok(!/not delivered|paste it again/i.test(text), 'does not claim non-delivery or direct the user to resend');
+    ok(st.calls === 1, 'one request for the paste');
+  } finally { cleanup(env); }
 });
 
 test('input: a network error is not retried (the write may have landed)', async () => {

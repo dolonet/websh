@@ -95,8 +95,21 @@ live program and a partially typed shell command).
 **I7. Acknowledging a batch means the entire batch reached the PTY.**
 A write can stop midway through a UTF-8 character. Continue from that
 byte offset. On failure report incomplete input and keep later keys
-away from the partial command. Guard: backend
-`TestInputReplyCarriesCursor.test_short_write_completes_only_the_remaining_utf8_bytes`.
+away from the partial command. A slow paste must leave the PTY free to
+resize. Guarded by backend `TestInputReplyCarriesCursor` in
+`test_short_write_completes_only_the_remaining_utf8_bytes` and
+`test_resize_during_stalled_paste`.
+
+**I8. Confirmed shell exit discards all pending typing.** A delayed 404 for
+an old input batch cannot put it back into a new shell after Reconnect.
+A tmux slot can be reused by an entirely different shell. On servers
+supporting session identification, held input after a transport loss
+requires confirmation of the original tmux session and pane. A failed
+check drops the held prefix and its queued suffix together. Removing a
+pane also cancels its right to reconnect. A delayed input or keepalive
+404 once reopened SSH immediately after Terminate. Guarded by frontend
+`test_session_exit.js` and browser `tmuxresume`, which checks execution
+in a surviving shell and in a new shell in the same slot.
 
 ## Output
 
@@ -604,6 +617,11 @@ its cursor catches up. Guard: backend `TestReadLoopDrainsOnStop`,
 releases its PTY, key and quota so a new connection can start at once.
 An unsuccessful reader startup must also remove the key. Guards:
 backend `TestLosslessReconnectHTTP`, `TestFailedSpawnLeavesNothingBehind`.
+The last line must survive returning from the alternate screen. A full
+terminal reset (RIS) clears it after delivery. Carrying the alternate
+cursor into the normal buffer can also place the closure notice on top
+of the final line. Guarded by browser `exittail` for normal exits and
+several alternate-screen cursor positions.
 
 ## Security (see also `docs/security.md`)
 

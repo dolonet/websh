@@ -79,6 +79,14 @@ and logged as a `WARN` at startup (as is any name no knob reads):
 | `WEBSH_RECORD_INPUT` | *(ignored)* | Keystroke recording is hard-disabled: the `"i"` event is never written, whatever this is set to. Setting it only produces a startup `WARN`. See [`security.md`](security.md#session-recording). |
 | `WEBSH_RECORD_MAX_BYTES` | `67108864` (64 MiB) | Per-recording ceiling; hitting it stops that recording with one `WARN` and never touches the session. `0` disables the cap. |
 
+A connecting SSH session reserves capacity through child exit and PTY
+cleanup. Its final output remains readable without occupying any
+session slot. Cleanup runs every 30 seconds and removes completed
+sessions after `SESSION_TIMEOUT` seconds from exit, even if a client
+keeps reading. The server retains at most the most recent
+`MAX_SESSIONS + MAX_BG_SESSIONS` completed sessions. Older output can
+therefore expire sooner during rapid connection churn.
+
 The PHP proxy talks to the backend over `WEBSH_SOCKET` (default
 `websh.sock` next to `websh.json`) and starts `server.py` with that
 same value, so `PORT` and `HOST` play no part in the shared-hosting

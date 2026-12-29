@@ -3367,12 +3367,8 @@ function _destroyPane(id, terminate) {
     clearTimeout(p._stuckTimer);
     p._stuckTimer = null;
   }
-  // Deferred-save timer (scheduleSaveCommit): same rationale as the
-  // _stuckTimer above. The p.sid guard inside the timer would NOT catch
-  // a pane closed mid-window — _destroyPane leaves p.sid set (it only
-  // reads it for the disconnect body) — so without this a Save ticked
-  // then aborted by closing the pane within SAVE_COMMIT_DELAY_MS would
-  // still POST and add a card. Clearing it also drops the closure's `p` ref.
+  // Cancel the deferred save so closing during its grace period
+  // cannot create a card after the pane has gone away.
   clearTimeout(p.saveCommitTimer);
   p._fitInFlight = false;
   p._pendingSettled = [];     // nothing to resume on a destroyed pane
@@ -3385,9 +3381,13 @@ function _destroyPane(id, terminate) {
     abortPoll(p);
     p.outGen = (p.outGen || 0) + 1;
     let body = {session_id: p.sid};
+    p.sid = null;       // invalidate late keepalive, input and output replies
     if (terminate) body.terminate = true;
     api('disconnect', {body: body}).catch(() => {});
   }
+  p.connecting = false;
+  closeInputGate(p);
+  clearPaneInput(p);
   p.term.dispose();
 
   let wrap = p.el.parentNode;
@@ -3559,6 +3559,7 @@ function _needsReconnectPwInput(p, reason) {
   return !!(p.host || p.connection);
 }
 function showReconnectBar(p, reason) {
+  if (!p.sid) clearPaneInput(p, true);
   let bar = p.el.querySelector('[data-reconnect]');
   if (!bar) return;
   let msg = bar.querySelector('span');
@@ -4323,11 +4324,15 @@ function endSession(p, o) {
   closeStream(p);
   abortPoll(p);
   p.outGen = (p.outGen || 0) + 1;      // any loop still in flight is stale
-  // The input queue is left alone: keys typed a moment ago may be for
-  // the tmux shell this pane is about to re-attach to. Whoever starts
-  // the next session decides (beginSessionIO / openInputGate: never
-  // into a new shell, never older than INPUT_HOLD_MS).
+  // Only disappearance of the websh session permits automatic
+  // re-attachment with pending input. A remote exit, failed login or
+  // manual restart invalidates even a 404 that has not arrived yet.
   closeInputGate(p);
+  if (o.holdInput) {
+    if (!p.inputResume) p.inputResume = {previous: p.tmuxAttach || null};
+  } else {
+    clearPaneInput(p, true);
+  }
   stopKeepalive(p);
   p.polling = false;
   p.connecting = false;
@@ -4785,6 +4790,22 @@ window.addEventListener('pagehide', sendDiagBeacon);
 window.addEventListener('pageshow', e => { if (e.persisted) _diagSent = false; });
 
 // ── Output payload (both transports) ────────────────────────────────
+// xterm copies the alternate cursor to the normal screen on 1047l.
+// Wait for it to parse the tail before finding the last occupied row.
+// Scan only the live screen, even if the user scrolled back.
+function writeExitNotice(p, text) {
+  let term = p.term, gen = p.outGen;
+  if (!term.buffer?.normal?.getLine) return term.write('\r\n' + text);
+  term.write('\r', () => {
+    if (panes[p.id] !== p || p.outGen !== gen || p.sid || p.connecting) return;
+    let buf = term.buffer.normal, row = term.rows - 1;
+    while (row > buf.cursorY && !buf.getLine(buf.baseY + row)?.translateToString(true)) row--;
+    // An interrupted application may have left origin mode or margins
+    // set. Address the whole screen so LF at the bottom scrolls normally.
+    term.write('\x1b[?6l\x1b[r\x1b[' + (row + 1) + ';1H\n' + text);
+  });
+}
+
 // Apply one decoded JSON payload from either transport. Returns true if
 // the session ended (auth_failed / alive=false / fatal session error)
 // so callers know to stop their read loop.
@@ -4806,7 +4827,8 @@ function handleOutputPayload(p, r, sid) {
     // re-enter connectPane and stomp our own reconnect attempt.
     if (!p.sid) return true;
     console.log('output: session error:', r.error);
-    endSession(p, {badge: true});
+    let missing = r._status === 404 || (!r._status && r.error === 'session not found');
+    endSession(p, {badge: true, holdInput: missing && p.persistent && (p.host || p.connection)});
     if(p.host || p.connection) {
       connectPane(p, {label:p.label, resume:p.persistent});
     } else { doAutoConnect(); }
@@ -4868,8 +4890,8 @@ function handleOutputPayload(p, r, sid) {
   // (reconnect placeholder). The login form never reopens on its own.
   if (r.auth_failed) {
     p.pendingSave = null;
-    p.term.write('\r\n\x1b[31m[websh: authentication failed]\x1b[0m\r\n');
     endSession(p, {disconnect: true, badge: true});
+    writeExitNotice(p, '\x1b[31m[websh: authentication failed]\x1b[0m\r\n');
     p.recentOutput = '';
     if (p.host || p.connection) showReconnectBar(p, 'auth_failed');
     saveSessions();
@@ -4882,8 +4904,8 @@ function handleOutputPayload(p, r, sid) {
     commitPendingSave(p);
   }
   if(r.alive===false){
-    p.term.write('\r\n\x1b[2m[websh: connection closed]\x1b[0m\r\n');
     endSession(p, {save: true});
+    writeExitNotice(p, '\x1b[2m[websh: connection closed]\x1b[0m\r\n');
     // Smart tmux fallback: a persistent pane whose session dies quickly
     // with a "not found" shape in the output is almost certainly a
     // missing tmux binary on the target. Offer re-probe / short-lived.
@@ -5318,11 +5340,9 @@ let INPUT_STALL_MS = 10000;     // a hung request must not freeze typing
 const INPUT_RETRIES = 3;
 
 // Keys typed while a persistent pane re-attaches (its server session
-// expired during an absence; the tmux shell is the same one) are held
-// and sent once it is back - they used to vanish, or sit in the queue
-// and go out with whatever was typed after a reconnect hours later.
-// Never into a NEW shell (non-persistent reconnect), and never stale:
-// the queue is dropped when nothing has been typed for INPUT_HOLD_MS.
+// expired during an absence) wait for the input gate. With a capable
+// server the first batch carries proof of the previous attachment.
+// A refused or unconfirmed batch must take its queued suffix with it.
 const INPUT_HOLD_MS = 20000;
 
 // A persistent pane that has just (re)connected is not ready for keys
@@ -5404,20 +5424,41 @@ function noteGateOutput(p, chunk) {
                                attached ? 500 : 1500);
 }
 
+function clearPaneInput(p, warn) {
+  let pending = (p.inputQueue && p.inputQueue.length) ||
+                (p.sealHeld && p.sealHeld.length) || p.inputInFlight;
+  clearTimeout(p.flushTimer);
+  p.flushTimer = null;
+  p.inputQueue = [];
+  p.inputQueuedAt = 0;
+  p.sealHeld = [];
+  p.latKeyAt = 0;
+  p.inputResume = null;
+  p.inputInFlight = null;    // late replies and retries lose their ticket
+  if (warn && pending) {
+    showToast('Connection ended with pending input. Check the terminal before typing again.', 'warn');
+  }
+}
+
 function openInputGate(p, why) {
   if (!p.inputGate) return;
   console.log('input gate: open (' + (why || 'timeout') + '), held keys:', p.inputQueue.join('').length);
   closeInputGate(p);
   p.inputGateAttached = false;
   scheduleFbPrefetch(p);
+  // A 404 for the previous input may still be on the way.
+  if (!p.inputQueue.length && !p.inputInFlight) p.inputResume = null;
   if (!p.inputQueue.length) return;
   if (Date.now() - (p.inputQueuedAt || 0) < INPUT_HOLD_MS) flushInput(p);
-  else p.inputQueue = [];
+  else clearPaneInput(p, true);
 }
 
-function holdInput(p, d) {
+function holdInput(p, d, first) {
+  // A second disappearance must not silently rebind a command to an
+  // intervening attach whose identity we never confirmed.
+  if (first.resume) p.inputResume = first.resume;
   p.inputQueue.unshift(d);
-  p.inputQueuedAt = Date.now();
+  p.inputQueuedAt = Math.max(first.at, p.inputQueuedAt || 0);
 }
 
 function queueInput(p, data) {
@@ -5484,16 +5525,22 @@ function flushInput(p) {
     parts = takeSealedHeld(p);
   }
   if (p.inputQueue.length) {
-    parts.push({d: p.inputQueue.join(''), at: Date.now(), sid: p.sid, k: p.latKeyAt || latNow()});
+    parts.push({d: p.inputQueue.join(''), at: p.inputQueuedAt || Date.now(),
+                sid: p.sid, k: p.latKeyAt || latNow()});
     p.inputQueue = [];
     p.latKeyAt = 0;
   }
   if (!parts.length) return;
+  if (p.inputResume) {
+    if (!parts[0].resume) parts[0].resume = p.inputResume;
+    p.inputResume = null;
+  }
   let d = parts.map(x => x.d).join('');
   // Only a large paste can approach the server body cap; for those, check
   // the real UTF-8 body size and surface an error instead of a silent 400.
   if(d.length > 1048576){
-    let body=JSON.stringify({session_id:p.sid,data:d});
+    let body=JSON.stringify({session_id:p.sid,data:d,
+                            resume_tmux: parts[0].resume && parts[0].resume.previous || undefined});
     if(new TextEncoder().encode(body).length > MAX_INPUT_BODY){
       showErr('Paste too large to send (server limit ~8 MB) — not sent.');
       return;
@@ -5516,6 +5563,18 @@ function discardUnconfirmedInput(p, sid) {
 
 function sendInputBatch(p, sid, d, attempt, parts) {
   if (!parts) parts = [{d: d, at: Date.now(), sid: sid}];
+  let resume = parts[0].resume;
+  let body = {session_id:sid, data:d};
+  if (resume) {
+    // Older servers omit tmux_attach on both connects. Never silently
+    // downgrade a checked re-attach if only one server supplied a token.
+    if (!!resume.previous !== !!p.tmuxAttach || Date.now() - parts[0].at >= INPUT_HOLD_MS) {
+      clearPaneInput(p);
+      showToast('Could not confirm the previous tmux pane in time. Held keys were not sent.', 'warn');
+      return;
+    }
+    if (resume.previous) body.resume_tmux = resume.previous;
+  }
   let lat = latBatch(parts);   // ── Input latency: one per batch, across resends
   let token = {};
   p.inputInFlight = token;
@@ -5524,8 +5583,15 @@ function sendInputBatch(p, sid, d, attempt, parts) {
     if (settled) return;
     settled = true;
     clearTimeout(stall);
-    if (p.inputInFlight === token) p.inputInFlight = null;
+    if (p.inputInFlight !== token) return;
+    p.inputInFlight = null;
+    if (p.sid && !p.inputGate && !p.inputQueue.length) p.inputResume = null;
     if (p.inputQueue.length && !p.flushTimer) flushInput(p);
+  };
+  let unconfirmed = () => {
+    if (!resume || p.inputInFlight !== token) return;
+    discardUnconfirmedInput(p, sid);
+    showToast('Reconnected input was not confirmed. Check the terminal before typing again.', 'warn');
   };
   // Give up waiting (not on the request): typing resumes; a reply that
   // turns up later changes nothing.
@@ -5534,9 +5600,11 @@ function sendInputBatch(p, sid, d, attempt, parts) {
   // second per 20 KB on top of the base.
   let stallMs = INPUT_STALL_MS + Math.floor(d.length / 20);
   let stall = setTimeout(() => {
+    if (p.inputInFlight !== token) return;
     // Not answered in time: the connection it went out on is probably
     // dead, and so is the output channel's. Cancel it, so it cannot
     // land later, after keys typed since.
+    unconfirmed();
     let sent = ctl && _sealSentRequests.get(ctl.signal);
     if (sent) {
       _sealReplyError(sent.ch, true, sent);
@@ -5544,12 +5612,13 @@ function sendInputBatch(p, sid, d, attempt, parts) {
     }
     if (ctl) { try { ctl.abort(); } catch (e) {} }
     latDrop(p, lat);
-    if (!sent && d.length > 1024) showErr('A paste of ' + Math.round(d.length / 1024) + ' KB was not delivered (no answer from the server) - paste it again.');
+    if (!sent && d.length > 1024) showErr('A paste of ' + Math.round(d.length / 1024) + ' KB has an unknown delivery status. Check the terminal before entering more.');
     release();
     kickOutput(p);
   }, stallMs);
   latSent(p, lat);
-  api('input',{body:{session_id:sid,data:d}, signal: ctl ? ctl.signal : undefined}).then(r => {
+  api('input',{body:body, signal: ctl ? ctl.signal : undefined}).then(r => {
+    if (p.inputInFlight !== token) { clearTimeout(stall); return; }
     if (!settled && r && r._status === 404 && r.error) {
       // The session is gone. Someone else may have noticed first (the
       // keepalive's 404 landing a few ms earlier, the output loop) and
@@ -5557,7 +5626,14 @@ function sendInputBatch(p, sid, d, attempt, parts) {
       // either way. After inputSaysSessionGone, so that endSession's
       // reset cannot touch them; before release().
       if (p.sid === sid) inputSaysSessionGone(p, r, sid);
-      if (p.persistent && (p.connecting || p.sid)) holdInput(p, d);
+      if (p.inputResume && (p.connecting || p.sid)) holdInput(p, d, parts[0]);
+      latDrop(p, lat);
+      release();
+      return;
+    }
+    if (r && r.code === 'tmux_changed') {
+      discardUnconfirmedInput(p, sid);
+      showToast('Could not confirm the previous tmux pane. Held keys were not sent.', 'warn');
       latDrop(p, lat);
       release();
       return;
@@ -5599,12 +5675,16 @@ function sendInputBatch(p, sid, d, attempt, parts) {
     if (!settled && safeRetry &&
         attempt < INPUT_RETRIES && p.sid === sid) {
       settled = true; clearTimeout(stall);
-      setTimeout(() => sendInputBatch(p, sid, d, attempt + 1, parts), 200 * (attempt + 1));
+      setTimeout(() => {
+        if (p.inputInFlight === token) sendInputBatch(p, sid, d, attempt + 1, parts);
+      }, 200 * (attempt + 1));
       return;
     }
+    if (!r || r.error || r.ok !== true) unconfirmed();
     if (!settled && r && !r.error) latReplied(p, lat); else latDrop(p, lat);
     release();
   }, e => {
+    unconfirmed();
     if (!settled && e && e.sealedDeliveryUnknown) discardUnconfirmedInput(p, sid);
     latDrop(p, lat);
     release();
@@ -5862,6 +5942,7 @@ function beginSessionIO(p, o) {
 }
 
 async function connectPane(p, opts) {
+  if (panes[p.id] !== p) return;    // late callback after close or Terminate
   // In-flight guard: a connect is already running for this pane. A second
   // entrant (double Reconnect click, a manual reconnect racing the
   // session-error auto-reconnect in handleOutputPayload) would launch a
@@ -6027,6 +6108,7 @@ async function connectPane(p, opts) {
       // only once the server accepted the connection.
       if (opts.password || opts.key) _setPaneSecret(p);
       p.outCursor = 0;          // a new session's output starts at offset 0
+      p.tmuxAttach = r.tmux_attach || null;
       if (r.slot_id) p.slotId = r.slot_id;
       if (r.tmux_cmd) p.tmuxCmd = r.tmux_cmd;
       p.connectedAt = Date.now();
@@ -6319,6 +6401,7 @@ function finalizeSuccess(opts, result, run) {
   p.slotId = result.slot_id || opts.slotId || null;
   p.tmuxCmd = result.tmux_cmd || opts.tmuxCmd || 'tmux';
   p.sid = result.session_id;
+  p.tmuxAttach = result.tmux_attach || null;
   p.outCursor = 0;              // a new session's output starts at offset 0
   p.connectedAt = Date.now();
   p.recentOutput = '';
