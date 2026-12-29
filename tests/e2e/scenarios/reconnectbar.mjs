@@ -182,6 +182,9 @@ export async function run({ b, t }) {
     showReconnectBar(p, ${J(reason || 'closed')}); return 1; })()`);
 
   // ── Split: two panes in one tab; A drops ──────────────────────────
+  // Headless Chromium can give an outer 1200x800 window a shorter page.
+  // Use the same page height as every later width change before fitting.
+  await width(1200);
   const iA = await b.connect({ persistent: false });
   const A = await b.ev(`Object.keys(panes)[${iA}]`);
   const iB = await b.split({ persistent: false });

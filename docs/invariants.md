@@ -383,6 +383,17 @@ solo state is set before the synchronous fit, so a restored lone pane
 connects at its full height. Guard: frontend `solo: …`; e2e `tabsolo`
 (`stty size` against the terminal after split and close).
 
+**U4b. A delayed PTY resize must preserve the latest pane size.** A
+layout pass while a resize is awaiting a reply used to send the same
+size twice. Suppress duplicate requests for that session while its
+resize is in flight. If a pane goes from 68x40 to 140x41 and back before
+the reply arrives, the PTY still needs the return to 68x40 even though
+that was the last confirmed size. A late reply for an old connection
+must leave the replacement session's confirmed size intact. Guards
+include frontend `test_resize_flight.js` in plain and sealed mode, and
+browser `tabsolo`, which checks the resize count and actual PTY size
+after closing the second pane during continuous output.
+
 **U5. Moving a pane never reconnects it.** Moving a pane to a new
 tab, into another tab, or merging a whole tab beside a pane moves the
 pane ELEMENT only (`movePaneToNewTab`, `movePaneToTab`, `mergeTabInto`

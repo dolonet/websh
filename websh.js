@@ -1420,26 +1420,12 @@ function createPane(container) {
   term.onData(d => queueInput(p, d));
   term.onBinary(d => queueInput(p, d));
   term.onResize(size => {
-    if(!p.sid) return;
-    if(p.resizeTimer) clearTimeout(p.resizeTimer);
+    let sid = p.sid;
+    if (!sid) return;
+    clearTimeout(p.resizeTimer);
     p.resizeTimer = setTimeout(() => {
-      p.resizeTimer=null;
-      if(!p.sid) return;
-      // Skip if the dimensions match what the server has already
-      // confirmed receiving — saves a round-trip when several refit
-      // triggers converge on the same size (held-key zoom past the
-      // cap, ResizeObserver echo, etc.). Commit-on-success: the
-      // lastSent fields are only updated after the POST resolves,
-      // so a failed POST naturally retries on the next refit. See
-      // flushPaneResize for the rationale.
-      if(p.lastSentCols === size.cols && p.lastSentRows === size.rows) return;
-      api('resize',{body:{session_id:p.sid,cols:size.cols,rows:size.rows}})
-        .then(r => {
-          if (r && r.error) return;
-          p.lastSentCols = size.cols;
-          p.lastSentRows = size.rows;
-        })
-        .catch(() => { /* leave lastSent alone so the next refit retries */ });
+      p.resizeTimer = null;
+      if (p.sid === sid) flushPaneResize(p, size);
     }, 150);
   });
   term.onSelectionChange(() => {
@@ -4340,6 +4326,10 @@ function endSession(p, o) {
   invalidateFbPrefetch(p);
   p.fbPrefetchWarmed = null;
   p.sid = null;
+  clearTimeout(p.resizeTimer);
+  p.resizeTimer = p.resizeInFlight = null;
+  p.resizeUnconfirmed = false;
+  p.lastSentCols = p.lastSentRows = 0;
   // The tracked cwd belongs to the shell that just went away; a
   // reconnect starts somewhere else and must re-learn it.
   p.cwd = '';
@@ -5795,18 +5785,11 @@ function beginSessionIO(p, o) {
   }
   p.polling = true;
   p.pollRetries = 0;
-  // Force a resize so resumed tmux sessions redraw at the real size.
-  // flushPaneResize uses p.term.cols/rows post-fit and updates
-  // p.lastSent* so subsequent refit triggers can dedup.
-  // A pane in a hidden tab (restored on reload) has no box: the PTY was
-  // created at the size the connect asked for, which is what the server
-  // now has; showTab() fits it and resizes only if that differs.
+  // A reconnect starts at the size requested in /connect. Only a
+  // different post-fit size needs a resize. A hidden tab has no box
+  // until showTab(), which runs the same check after its fit.
   if (paneHidden(p)) {
     p._fitDeferred = true;
-    if (p._connectCols && p._connectRows) {
-      p.lastSentCols = p._connectCols;
-      p.lastSentRows = p._connectRows;
-    }
   } else {
     p.fitAddon.fit();
     flushPaneResize(p);
@@ -5927,8 +5910,6 @@ async function connectPane(p, opts) {
   if (p.conn_id && vaultEpoch !== _vaultSignOutEpoch) return;
   let body = buildConnectBody(rec, p.term.cols, p.term.rows);
   if (opts.resume && p.slotId) body.resume_slot_id = p.slotId;
-  // The size this PTY starts at (beginSessionIO, for a hidden pane).
-  p._connectCols = body.cols; p._connectRows = body.rows;
 
   api('connect', {body: body})
     .then(r => {
@@ -5979,6 +5960,12 @@ async function connectPane(p, opts) {
         return;
       }
       p.sid = r.session_id;
+      // Keep the first visible sync for a freshly restored pane. A
+      // returning pane or a hidden tab already has the requested size.
+      if (p.connectedAt || paneHidden(p)) {
+        p.lastSentCols = body.cols;
+        p.lastSentRows = body.rows;
+      }
       // Remember credentials re-entered in the inline Reconnect bar
       // only once the server accepted the connection.
       if (opts.password || opts.key) _setPaneSecret(p);
@@ -10192,18 +10179,36 @@ function zoomOut(){ settings.fontSize=Math.max(settings.fontSize-2,8); fontSize=
 // desynced client and server until the user happened to resize to a
 // DIFFERENT value — exactly the right-edge-overflow class of bug
 // commit 7738ed1 was meant to eliminate.
-function flushPaneResize(p) {
+function flushPaneResize(p, size) {
   if (!p || !p.sid) return;
-  let cols = p.term.cols, rows = p.term.rows;
-  if (p.lastSentCols === cols && p.lastSentRows === rows) return;
   if (p.resizeTimer) { clearTimeout(p.resizeTimer); p.resizeTimer = null; }
-  api('resize', {body: {session_id: p.sid, cols: cols, rows: rows}})
-    .then(r => {
-      if (r && r.error) return;
+  let sid = p.sid, {cols, rows} = size || p.term;
+  // The debounce and the settle loop can both run before a slow ACK.
+  // Serialize them, retaining just the newest requested size. Check the
+  // pending request FIRST: in A -> B -> A the last A must follow B even
+  // while A is still the last confirmed geometry.
+  let pending = p.resizeInFlight;
+  if (pending && pending.sid === sid) {
+    pending.next = pending.cols === cols && pending.rows === rows ? null : {cols, rows};
+    return;
+  }
+  if (!p.resizeUnconfirmed && p.lastSentCols === cols && p.lastSentRows === rows) return;
+  let request = p.resizeInFlight = {sid, cols, rows};
+  let finish = ok => {
+    if (p.sid !== sid || p.resizeInFlight !== request) return;
+    p.resizeInFlight = null;
+    // A lost ACK can still mean the PTY changed. A reversal may be
+    // queued here or waiting for the debounce, so check both on retry.
+    p.resizeUnconfirmed = !ok;
+    if (ok) {
       p.lastSentCols = cols;
       p.lastSentRows = rows;
-    })
-    .catch(() => { /* leave lastSent alone so the next refit retries */ });
+    }
+    // A newer debounce supersedes this queued size.
+    if (request.next && !p.resizeTimer) flushPaneResize(p, request.next);
+  };
+  api('resize', {body: {session_id: sid, cols, rows}})
+    .then(r => finish(r && !r.error && r.ok !== false), () => finish(false));
 }
 
 // applySettings(opts):
