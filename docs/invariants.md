@@ -725,6 +725,9 @@ before spawning SSH. An older client can omit it. Guards: backend
 **T1. A green run means `failed: 0`.** A frontend run that dies prints
 no summary; that is a failure. `scripts/check.sh` enforces it.
 
+A Node process can also fail after printing a good summary. Check its
+exit status on every run. Guarded by backend `TestCheckExit`.
+
 **T2. Tests wait for a signal, not for time.** Browser pixel and terminal-size
 baselines wait for `document.fonts.ready` and settled layout. A late
 webfont changed an unlinked control's lowest ink row from 11 to 14 and
