@@ -71,7 +71,7 @@ class FakeWebsh {
   }
   restart() { this.channels.clear(); }      // channels live in memory only
   config() {
-    const c = {restrict_hosts: false, connections: [], upload_chunks: true, proto: 1, version: 'test',
+    const c = {restrict_hosts: false, connections: [], isolate_storage: false, upload_chunks: true, proto: 1, version: 'test',
                session_timeout: 300};
     if (this.reportSealed) c.sealed = {available: this.available, wire: this.wireVersion || 2, identity: this.available ? this.fp : null};
     // upload-text spec: the server takes {"b64"} JSON upload bodies.

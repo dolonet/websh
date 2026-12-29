@@ -1890,7 +1890,7 @@ def _load_creds():
     try:
         st = os.stat(path)
         key = (st.st_mtime, st.st_size)
-        if _creds_cache is not None and key == _creds_cache_key:
+        if _creds_unreadable is None and _creds_cache is not None and key == _creds_cache_key:
             return _creds_cache
         with open(path, "r") as f:
             data = json.load(f)
@@ -4806,10 +4806,6 @@ def _sealed_identity(create=False):
             try:
                 with open(path, "rb") as f:
                     pem = f.read()
-                key = _c_ser.load_pem_private_key(pem, password=None)
-                if not isinstance(key, _c_ec.EllipticCurvePrivateKey) or \
-                        key.curve.name != "secp256r1":
-                    raise ValueError("not an ECDSA P-256 key")
             except FileNotFoundError:
                 if not (create or explicit):
                     return None     # main() creates it; nothing cached
@@ -4817,14 +4813,31 @@ def _sealed_identity(create=False):
                 pem = key.private_bytes(
                     _c_ser.Encoding.PEM, _c_ser.PrivateFormat.PKCS8,
                     _c_ser.NoEncryption())
-                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL,
-                             0o600)
+                # Publish a complete, synced 0600 file without replacing an
+                # identity another process may have created in the meantime.
+                fd, stage = tempfile.mkstemp(prefix=".websh-identity-",
+                                             dir=os.path.dirname(path) or ".")
                 try:
-                    os.write(fd, pem)
+                    try:
+                        _write_file_all(fd, pem)
+                        if os.fstat(fd).st_size != len(pem):
+                            raise OSError(errno.EIO, "incomplete sealed identity")
+                        os.fsync(fd)
+                    finally:
+                        os.close(fd)
+                    try:
+                        os.link(stage, path)
+                    except FileExistsError:
+                        with open(path, "rb") as f:
+                            pem = f.read()
+                    else:
+                        _log("INFO", "sealed channel: created identity key {}"
+                             .format(path))
                 finally:
-                    os.close(fd)
-                _log("INFO", "sealed channel: created identity key {}"
-                     .format(path))
+                    os.unlink(stage)
+            key = _c_ser.load_pem_private_key(pem, password=None)
+            if not isinstance(key, _c_ec.EllipticCurvePrivateKey) or key.curve.name != "secp256r1":
+                raise ValueError("not an ECDSA P-256 key")
             spki = key.public_key().public_bytes(
                 _c_ser.Encoding.DER,
                 _c_ser.PublicFormat.SubjectPublicKeyInfo)

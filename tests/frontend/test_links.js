@@ -70,8 +70,11 @@ async function env() {
   const win = dom.window;
   const rec = {termOpts: [], addons: [], webLinks: [], providers: [], opened: [], confirms: 0, alerts: 0};
   fakes(win, rec);
-  // No server: every API call gets an empty answer.
-  win.fetch = () => sleep(1).then(() => ({ok: true, status: 200, json: () => Promise.resolve({}), text: () => Promise.resolve('{}')}));
+  win.fetch = async url => {
+    const action = new URL(url, win.location.href).searchParams.get('action');
+    const body = action === 'config' ? {restrict_hosts: false, connections: [], isolate_storage: false} : {};
+    return {ok: true, status: 200, json: async () => body, text: async () => JSON.stringify(body)};
+  };
   win.localStorage.clear();
   // A new tab: either window.open(url, ...) or window.open() + location.
   // Like a browser: with 'noopener'/'noreferrer' in the features the
@@ -88,9 +91,14 @@ async function env() {
   };
   win.confirm = () => { rec.confirms++; return false; };
   win.alert = () => { rec.alerts++; };
-  win.eval(js);
-  try { await Promise.race([win.eval('bootReady'), sleep(2000)]); } catch (e) {}
-  await sleep(20);
+  // bootReady is lexical in jsdom. Read it in the same eval as the
+  // application so no scenario can close its window during startup.
+  const ready = win.eval(js + '\n;bootReady.then(() => serverConfig)');
+  const config = await Promise.race([ready, new Promise(resolve => win.setTimeout(resolve, 3000))]);
+  if (!config || win.document.getElementById('configRetry')) {
+    win.close();
+    throw Error('Link fixture did not finish loading its configuration');
+  }
   return {dom, win, rec};
 }
 
