@@ -62,6 +62,11 @@ non-persistent sessions. Errors: `429` rate limit / session caps,
 `403` deny-list or user-list rejection, `404` unknown named
 connection / saved entry, `400` validation, `500` spawn failure.
 
+A persistent connection also returns `tmux_attach`, an opaque marker
+for this attachment (32 lowercase hex digits). Keep it in memory only.
+The marker has no authorization role. The session id and any configured
+identity checks are still required.
+
 Named connections (Prompt and Ready) accept an optional
 `expected_target` object with the exact `host` (string), `port` (integer)
 and `username` (string) the user chose. The server compares all three
@@ -95,6 +100,16 @@ that input nor send its already queued continuation on its own. A
 failed write stops the SSH connection and leaves the final output
 available. A request timing out while waiting for an earlier writer
 has not touched the PTY and does not stop that writer.
+
+For input held across an automatic persistent reconnect, include
+`resume_tmux` with the previous connection's `tmux_attach`. Before
+writing, the server checks the two attachments and the current pane
+through the SSH side channel. A failed check returns HTTP 409 with
+`ok: false` and `code: "tmux_changed"`. No bytes went to the PTY.
+The side-channel rate limit applies. Omit the field for regular input.
+If both connections lack the extension, an older server still uses
+the original 404 recovery flow. If only one supports it, discard held
+keys and warn the user.
 
 ### GET /api/output?session_id=
 Long-poll: waits up to ~10 s for PTY output. Reply:

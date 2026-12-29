@@ -151,9 +151,11 @@ the PTY resends the same batch first: a 503 with `code: busy` or
 `code: restarting` (also the exact legacy `error: busy` reply), or a
 429 with `code: rate_limited`. A generic 502, 503 or 429 and a network
 error are not retried: the write may have landed, and a doubled key is
-worse than a lost one. `404` means the session is gone: the pane reconnects,
-and for a persistent pane the batch is held for the re-attach (see
-`docs/persistent-sessions.md`, "Coming back after an absence").
+worse than a lost one. A `404` can trigger automatic recovery. Persistent
+panes hold the batch for the re-attach and request a tmux identity
+check before writing. A confirmed remote exit or closing the pane
+invalidates both queued keys and late input replies. See
+[`persistent-sessions.md`](persistent-sessions.md#coming-back-after-an-absence).
 
 In sealed mode, when a held command prefix expires, all keys queued
 behind it are dropped together. Sending only the fresh suffix could
@@ -286,6 +288,15 @@ ACK from the client, which is overkill — the practical result is
 
 The PTY reader publishes completion after draining output, reaping
 the child, classifying authentication failure and appending the reset.
+The reset restores the normal screen, cursor visibility and text
+attributes. A full reset (RIS) would erase the final output, and a
+saved cursor could place the disconnect notice over the last line.
+Even without restoring a saved cursor, xterm copies the alternate
+cursor position to the normal screen on `1047l`. Once xterm has parsed
+the tail, the client places the notice below both the cursor and the
+last occupied row of the normal screen. A reconnect invalidates the
+pending notice and starts with a full terminal reset.
+
 All three output paths check that publication and the final position
 after reading. A prefix stays nonterminal even if the child has since
 exited. The last SSE data frame can signal the end and is followed by

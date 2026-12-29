@@ -24,6 +24,8 @@ and on the network, and unit tests passed while they were live.
 | `drop` | the stream's connection is reset three times |
 | `silent` | the connection dies without FIN/RST (Wi-Fi switch): output returns by itself |
 | `restart` | websh restarts: a persistent pane re-attaches to the same tmux shell |
+| `tmuxresume` | queued input reaches the original tmux pane once. A replacement in the same slot receives none. Requires isolated SSH |
+| `exittail` | the last line remains visible once after a shell exits on either terminal screen while the output stream is closed |
 | `away` | two panes, tab frozen 75 s, server session expired: both back, first keys delivered |
 | `upload` | 12 MB upload with the connection reset twice under it: arrives whole and identical |
 | `tabs` | two tabs: output streams into the hidden one, its PTY keeps its size, shown again it is refitted; a reload restores tabs, order and the active tab |

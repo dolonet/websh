@@ -383,8 +383,11 @@ OUTPUT_BUF_KEEP = 524288      # keep last 512 KB on truncation
 # server had already "written" into a socket that never delivered them.
 OUTPUT_REPLAY_BYTES = max(4096, _int_env("OUTPUT_REPLAY_BYTES", str(512 * 1024)))
 
-# Terminal reset sequence: exit alt screen, show cursor, reset attrs, full reset
-TERM_RESET = b"\x1b[?1049l\x1b[?25h\x1b[0m\x1bc"
+# Restore the normal buffer, show the cursor and reset text attributes.
+# RIS would erase the final output. Use 1047l here because 1049l can
+# restore an old saved cursor even on a normal screen, making the
+# disconnect notice overwrite text printed after leaving an application.
+TERM_RESET = b"\x1b[?1047l\x1b[?25h\x1b[0m"
 
 # Password prompt patterns (lowercase, checked against lowered PTY output)
 PASSWORD_PROMPTS = ("password:", "password for", "passcode:", "passphrase")
@@ -520,7 +523,7 @@ TMUX_IDLE_TTL = max(0, _int_env("WEBSH_TMUX_IDLE_TTL", "259200"))
 
 def _build_remote_command(slot_id, tmux_cmd, ttl_seconds,
                           tmux_options=None,
-                          poll_seconds=WATCHDOG_POLL_SECONDS):
+                          poll_seconds=WATCHDOG_POLL_SECONDS, tmux_attach=None):
     """Shell command sent via ssh to create-or-attach the websh-<slot>
     tmux session on the target.
 
@@ -574,6 +577,18 @@ def _build_remote_command(slot_id, tmux_cmd, ttl_seconds,
     attach = (tmux_cmd + " start-server" + pre + " \\; new-session -A -D -s " + tname
               + ' -- "$SHELL" -l \\; set -g mouse on'
               + ' \\; set -g status off')
+    if tmux_attach:
+        # Keep only the last two attaches in this exact session. Each
+        # records the login process as well as the active pane. An old
+        # slot name alone proves nothing after new-session -A creates a
+        # replacement, even if a new tmux server reuses $0 and %0.
+        # The value comes from uuid4 here on the server, never the wire.
+        if not re.fullmatch(r"[0-9a-f]{32}", tmux_attach):
+            raise ValueError("invalid tmux attachment marker")
+        target = " \\; set -qF -t =" + tname + ": "
+        attach += (target + "@websh_previous '#{@websh_current}'"
+                   + target + "@websh_current '" + tmux_attach
+                   + " #{session_id} #{pane_id} #{pane_pid}'")
     if ttl_seconds <= 0:
         return "exec " + attach
 
@@ -2492,6 +2507,7 @@ class SSHSession(object):
                 _audit_id(session_id), ", ".join(sorted(_ssh_opts_dropped))))
         self.persistent = bool(persistent and slot_id)
         self.slot_id = slot_id if self.persistent else None
+        self.tmux_attach = uuid.uuid4().hex if self.persistent else None
         self.tmux_cmd = tmux_cmd if _TMUX_CMD_RE.match(tmux_cmd or "") else "tmux"
         self._tmux_options = list(tmux_options or ())
 
@@ -2638,7 +2654,8 @@ class SSHSession(object):
             # slot_id + tmux_cmd are validated so no escaping needed.
             ssh_cmd.append(_build_remote_command(
                 self.slot_id, self.tmux_cmd, TMUX_IDLE_TTL,
-                tmux_options=self._tmux_options))
+                tmux_options=self._tmux_options,
+                tmux_attach=getattr(self, "tmux_attach", None)))
         return ssh_cmd
 
     def _spawn(self, host, port, username, cols, rows):
@@ -3575,6 +3592,31 @@ class SSHSession(object):
             # exception with an empty str() — callers branch on `if err:`.
             return None, err_prefix + (str(e) or repr(e))
         return proc, None
+
+    def resumed_tmux(self, previous):
+        """Verify where keys held across a lost SSH session would go."""
+        if (not self.alive or not self.persistent or not self.slot_id
+                or not self.tmux_attach or not self._mux_ready()
+                or not isinstance(previous, str)
+                or not re.fullmatch(r"[0-9a-f]{32}", previous)):
+            return False
+        # One read over the authenticated side channel, never a probe
+        # typed into the shell or the foreground program. '=name:' gives
+        # display-message the active pane of this exact session.
+        fmt = ("#{@websh_previous} #{@websh_current} "
+               "#{session_id} #{pane_id} #{pane_pid} #{pane_dead}")
+        query = (self.tmux_cmd + " display-message -p -t " +
+                 shlex.quote("=websh-" + self.slot_id + ":") + " " + shlex.quote(fmt))
+        proc, err = self._mux_run(query, 4, "tmux identity lookup timeout")
+        if err or proc.returncode:
+            return False
+        fields = proc.stdout.decode("ascii", "replace").split()
+        if len(fields) != 12 or fields[-1] != "0":
+            return False
+        identity = fields[8:11]
+        return (self.alive and fields[:4] == [previous] + identity
+                and fields[4:8] == [self.tmux_attach] + identity
+                and bool(re.fullmatch(r"\$[0-9]+ %[0-9]+ [1-9][0-9]*", " ".join(identity))))
 
     def tmux_capture(self):
         """Capture the full tmux pane buffer (scrollback + visible) over
@@ -5978,6 +6020,8 @@ class Handler(BaseHTTPRequestHandler):
                 "alive": session.alive,
                 "auth_failed": session.auth_failed,
                 "persistent": persistent,
+                **({"tmux_attach": session.tmux_attach}
+                   if persistent and isinstance(getattr(session, "tmux_attach", None), str) else {}),
                 "slot_id": slot_id,
                 "tmux_cmd": session.tmux_cmd,
             })
@@ -6023,6 +6067,13 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(data, str):
                 self._json({"error": "data must be a string"}, 400)
                 return
+            if "resume_tmux" in body:
+                if self._side_channel_throttled():
+                    return
+                if not session.resumed_tmux(body["resume_tmux"]):
+                    self._json({"ok": False, "code": "tmux_changed",
+                                "error": "could not confirm the previous tmux pane"}, 409)
+                    return
             # Measurement must never fail or hold a keystroke: a session
             # object without the hooks, or any error in them, just goes
             # unmeasured.

@@ -38,13 +38,33 @@ gone (any request answers `404 session not found`) and re-attaches to
 the same tmux session by its slot id, typically within 2-3 seconds.
 No reload, no click.
 
-Keys typed in that window are not lost: they are held and sent once
-tmux has attached and gone quiet (it switches to the alternate screen
-on attach), because keys written while ssh is still logging in are
-eaten by the login. They are held for at most 20 s, and only for
-persistent panes - a non-persistent pane reconnects to a *new* shell,
-which must never receive keys meant for the old one. A pane that is
-simply disconnected (nobody is reconnecting it) drops what is typed.
+During automatic recovery the browser holds input while SSH logs in
+and tmux redraws the pane. The ordinary tmux queue expires 20 seconds
+after the **most recent keystroke**. In sealed mode, if the encrypted
+channel could not send the start of a command and that batch is over
+20 seconds old, the browser discards the entire queue for that session
+so it cannot send the rest of the command on its own.
+
+On attach, tmux records a fresh marker and the active session id,
+pane id and original process id in session-local options. It keeps
+only the last two attachments.
+Before accepting held input the server checks both markers against
+the live pane over the SSH ControlMaster connection. The check never
+types anything into the terminal and works while an application runs.
+
+The marker describes the active pane at attach time. Switching tmux
+windows or panes afterwards can leave another pane active when the
+connection drops. In that case the session can still reattach, but
+the browser discards held input even though the session name and the
+tmux server are unchanged. Check the active pane before typing again.
+
+Reusing a slot name can create a **new shell**. If the pane changed,
+another attachment intervened, or the check failed, the browser drops
+the held input and its queued continuation and shows a warning. A
+confirmed exit clears pending keys immediately, including any late
+retry. A manual Reconnect starts with an empty queue. A non-persistent
+pane also drops input on disconnect. Older servers without attachment
+markers retain the original slot-based recovery on a 404.
 
 The same happens when websh itself is restarted (a deploy): the
 server drops its streams without declaring the sessions ended, and

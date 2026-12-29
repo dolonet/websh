@@ -3210,15 +3210,24 @@ test('reconnect-bar: one alarm, not two - the card is quiet unless it must not b
   // Every line websh writes into the terminal shares one form, so ours
   // are never mistaken for the remote's output - and a link that simply
   // dropped no longer shouts in bright red next to a red badge.
-  const notices = js.match(/term\.write\('\\r\\n\\x1b\[[^']*'/g) || [];
+  // The exit helper positions its own line after pending output drains.
+  const notices = js.match(/(?:term\.write\('\\r\\n|writeExitNotice\(p, ')\\x1b\[[^']*'/g) || [];
   ok(notices.length >= 4, 'terminal notices found (' + notices.length + ')');
   ok(notices.every(n => /\[websh: /.test(n)),
      'all of them are [websh: ...]; got ' + JSON.stringify(notices));
   ok(!/\\x1b\[91m/.test(js), 'none of them is bright red');
   ok(/\\x1b\[2m\[websh: connection lost\]/.test(js),
      'a dropped link is a dim note, not an error');
-  ok(/\\x1b\[31m\[websh: authentication failed\]/.test(js),
+  ok(/\\x1b\[2m\[websh: backend restarted, session lost\]/.test(js),
+     'a backend restart is a dim note');
+  ok(/writeExitNotice\(p, '\\x1b\[2m\[websh: connection closed\]/.test(js),
+     'normal closure stays dim');
+  ok(/writeExitNotice\(p, '\\x1b\[31m\[websh: authentication failed\]/.test(js),
      'a rejected password still reads as an error');
+  ok(/term\.write\('\\r\\n\\x1b\[2m\[websh: ' \+ r\.lost/.test(js),
+     'lost output is a dim note');
+  ok(/term\.write\('\\r\\n\\x1b\[31m\[websh: ' \+ msg/.test(js),
+     'a connection error stays red');
   ok(/\.xterm\{padding:4px 6px 2px/.test(css),
      'top padding keeps the first row and its cursor off the pane bar');
   ok(/\.reconnect-bar\.bare\{background:none;border:none;box-shadow:none/.test(css),
