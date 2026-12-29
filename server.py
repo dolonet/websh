@@ -2289,7 +2289,8 @@ def _bad_rel_path(p):
     oversized, absolute, NUL-bearing, or traversing (a `..` segment).
     Shared by the upload family — keep the rules in one place so the
     staging path and its cleanup path can never drift apart."""
-    return (not p or len(p) > 4096 or p.startswith("/")
+    return (not isinstance(p, str) or not p or len(p) > 4096 or p.startswith("/")
+            or _ambiguous_file_path(p)
             or "\x00" in p or ".." in p.split("/"))
 
 
@@ -2408,6 +2409,19 @@ def _side_channel_status(msg):
     if ("permission" in m or "not permitted" in m or "read-only" in m):
         return 403
     return 502
+
+
+_UNADDRESSABLE_NAME = "This path cannot be identified safely by the file browser. Use the terminal."
+
+
+def _ambiguous_file_path(path):
+    # Older clients cached replacement-decoded names. Even a literal U+FFFD
+    # in a valid UTF-8 name can be another file's cached display label.
+    return isinstance(path, str) and ("\ufffd" in path or re.search(r"[\ud800-\udfff]", path) is not None)
+
+
+class _DirectoryEntries(list):
+    skipped_names = 0
 
 
 def _sh_b64(var, b64):
@@ -4187,6 +4201,8 @@ class SSHSession(object):
         Returns (ok, final_path_or_error)."""
         if not home and dest_dir is None and (not self.persistent or not self.slot_id):
             return False, "non-persistent"
+        if _ambiguous_file_path(dest_dir) or _ambiguous_file_path(final_name):
+            return False, _UNADDRESSABLE_NAME
         if not self._mux_ready():
             return False, "control socket not ready"
 
@@ -4205,47 +4221,37 @@ class SSHSession(object):
             b_dir = base64.b64encode(dest_dir.encode("utf-8")).decode("ascii")
             cwd_expr = _sh_b64('c', b_dir) + '; cwd="$c"; '
         else:
-            target = "websh-" + self.slot_id
-            cwd_expr = ('cwd=$(' + self.tmux_cmd + ' display -p -t ' + target +
-                        ' "#{pane_current_path}" 2>/dev/null); '
-                        '[ -n "$cwd" ] || cwd="$HOME"; ')
+            cwd_expr = self.pane_cwd_expr() + 'cwd="${D:-$HOME}"; '
 
-        # One ssh roundtrip via ControlMaster:
-        #   1. resolve the destination directory (named, home or tmux)
-        #   2. fall back to $HOME if tmux didn't tell us
-        #   3. cd there
-        #   4. find a non-colliding final name with the same ext-aware
-        #      auto-increment logic the client used to ship inline
-        #   5. mv -- "$HOME/$t" "./$f" (—— and ./ keep the destination
-        #      from being parsed as an option even if $f starts with -)
-        #   6. echo the resolved absolute path so the API caller can
-        #      surface it to the user
+        # Prepare the file on the destination filesystem. Linking into "."
+        # publishes the staging file's basename with one no-replace syscall,
+        # including when the destination exists as a directory or dangling
+        # symlink. The original is kept until publication succeeds.
         remote_cmd = (
-            _sh_b64('t', b_tmp) + '; ' +
-            _sh_b64('f', b_final) + '; ' +
+            _sh_b64('t', b_tmp) + '; ' + _sh_b64('f', b_final) + '; ' +
             cwd_expr +
-            # Distinct exit codes, because the shells disagree about the
-            # wording: dash's cd says "can't cd to /x" with no errno at
-            # all, where bash says "No such file or directory". Deciding
-            # here keeps the reason (and its HTTP status) the same on
-            # every remote.
-            '[ -d "$cwd" ] || exit 3; '
-            'cd -- "$cwd" || exit 4; '
-            'b="${f%.*}"; e="${f##*.}"; '
-            'if [ "$b.$e" = "$f" ]; then '
-                'n=1; while [ -e "$f" ]; do f="$b($n).$e"; n=$((n+1)); done; '
-            'else '
-                # Build name(1), name(2), ... from the ORIGINAL name each
-                # iteration. The old `${f%(*)}` stripped the shortest "(...)"
-                # suffix, which mangled real names containing parentheses
-                # (e.g. "report(final)" -> "report(1)" instead of
-                # "report(final)(1)"). Keeping the base in $o avoids both the
-                # mangling and the name(1)(2)(3) accumulation.
-                'o="$f"; n=1; while [ -e "$f" ]; do f="$o($n)"; n=$((n+1)); done; '
-            'fi; '
-            'mv -- "$HOME/$t" "./$f" || exit 5; printf %s "$cwd/$f"'
+            '[ -d "$cwd" ] || exit 3; cd -- "$cwd" || exit 4; '
+            't="$HOME/$t"; [ -f "$t" ] && [ ! -L "$t" ] || exit 5; '
+            'stage=$(mktemp -d ./.websh-place.XXXXXXXX) || exit 5; '
+            "old=$f; trap 'rm -f -- \"$stage/$old\" \"$stage/$f\"; rmdir -- \"$stage\"' EXIT; "
+            'ln -- "$t" "$stage/$f" 2>/dev/null || cp -p -- "$t" "$stage/$f" || exit 5; '
+            'o=$f; b=${f%.*}; e=${f##*.}; n=0; '
+            'while [ -e "./$f" ] || [ -L "./$f" ] || ! ln -- "$stage/$f" . 2>/dev/null; do '
+              # Some destination filesystems support only ordinary files.
+              # Reserve a regular entry with exclusive creation and rename
+              # our same-filesystem staging file over our own reservation.
+              'if [ ! -e "./$f" ] && [ ! -L "./$f" ]; then '
+                'marker="$stage/.missing"; [ "$f" != .missing ] || marker="$stage/.missing2"; '
+                'if ln -s -- "$marker/$f" . 2>/dev/null || '
+                  '{ [ ! -e "./$f" ] && [ ! -L "./$f" ] && (set -C; : > "./$f") 2>/dev/null; }; then '
+                  'mv -f -- "$stage/$f" "./$f" || { rm -- "./$f"; exit 5; }; break; fi; '
+                '[ -e "./$f" ] || [ -L "./$f" ] || exit 5; fi; '
+              'old=$f; n=$((n+1)); '
+              'if [ "$b.$e" = "$o" ]; then f="$b($n).$e"; else f="$o($n)"; fi; '
+              'mv -- "$stage/$old" "$stage/$f" || exit 5; '
+            'done; rm -- "$t" || exit 5; printf %s "$cwd/$f"'
         )
-        proc, err = self._mux_run(remote_cmd, 15, "finalize timeout")
+        proc, err = self._mux_run(remote_cmd, UPLOAD_TIMEOUT, "finalize timeout")
         if err:
             return False, err
         if proc.returncode == 3:
@@ -4260,7 +4266,7 @@ class SSHSession(object):
         if proc.returncode != 0:
             err = proc.stderr.decode("utf-8", "replace").strip()[:300]
             return False, "finalize exit %d: %s" % (proc.returncode, err)
-        return True, proc.stdout.decode("utf-8", "replace").strip()
+        return True, proc.stdout.decode("utf-8", "replace")
 
     def remove_remote_tmp(self, rel_path):
         """Best-effort delete $HOME/<rel_path> over the ControlMaster
@@ -4298,8 +4304,14 @@ class SSHSession(object):
         that covers them when the remote shell emits it."""
         if not self.persistent or not self.slot_id:
             return ""
-        return ('D=$(' + self.tmux_cmd + ' display -p -t websh-' +
-                self.slot_id + ' "#{pane_current_path}" 2>/dev/null); ')
+        # Command substitution drops *all* trailing newlines. Protect
+        # the output with a sentinel and trim exactly one character
+        # (tmux display -p's record delimiter) plus the sentinel. Both
+        # listing and placement must preserve the directory verbatim.
+        target = shlex.quote("=websh-" + self.slot_id + ":")
+        return ('D=$(' + self.tmux_cmd + ' display -p -t ' + target +
+                ' "#{pane_current_path}" 2>/dev/null && printf x) '
+                '&& [ "$D" != x ] && D=${D%?x} || D=; ')
 
     def list_dir(self, remote_path, pane_cwd=False):
         """List a directory via the ControlMaster side-channel.
@@ -4315,7 +4327,9 @@ class SSHSession(object):
         if not self._mux_ready():
             return None, None, "control socket not ready"
 
-        b64 = base64.b64encode(remote_path.encode("utf-8")).decode("ascii")
+        if not pane_cwd and _ambiguous_file_path(remote_path):
+            return None, None, _UNADDRESSABLE_NAME
+        b64 = base64.b64encode(("" if pane_cwd else remote_path).encode("utf-8")).decode("ascii")
         # Entry rows are NUL-terminated (not \n) so filenames containing
         # an embedded newline don't split a row in half. The PWD: line
         # before the entries is NUL-terminated too: a directory whose
@@ -4344,7 +4358,9 @@ class SSHSession(object):
                 'case "$P" in '
                   '/*) D="$P";; '
                   '"~") D="$HOME";; '
-                  '"~/"*) D="$HOME/${P#~/}";; '
+                  # Strip the prefix through the first slash. Bash would
+                  # expand an unquoted tilde inside a parameter pattern.
+                  '"~/"*) D="$HOME/${P#*/}";; '
                   '*) D="$HOME/$P";; '
                 'esac; '
             )
@@ -4409,7 +4425,12 @@ class SSHSession(object):
         abs_path = remote_path
         nul = raw.find(b"\0")
         if nul >= 0 and raw[:4] == b"PWD:":
-            abs_path = raw[4:nul].decode("utf-8", "replace")
+            try:
+                abs_path = raw[4:nul].decode("utf-8")
+            except UnicodeDecodeError:
+                return None, None, _UNADDRESSABLE_NAME
+            if _ambiguous_file_path(abs_path):
+                return None, None, _UNADDRESSABLE_NAME
             raw = raw[nul + 1:]
 
         # S records are GNU metadata; all other records are the same
@@ -4423,16 +4444,23 @@ class SSHSession(object):
                 metadata[parts[3][2:]] = parts[1:3]
             elif row:
                 rows.append(row)
-        entries = []
+        entries = _DirectoryEntries()
         for row in rows:
             raw_parts = row.split(b"\t", 3)
             if len(raw_parts) == 4 and raw_parts[3] in metadata:
                 raw_parts[1:3] = metadata[raw_parts[3]]
                 row = b"\t".join(raw_parts)
-            parts = row.decode("utf-8", "replace").split("\t", 3)
+            try:
+                parts = row.decode("utf-8").split("\t", 3)
+            except UnicodeDecodeError:
+                entries.skipped_names += 1
+                continue
             if len(parts) != 4 or not parts[3]:
                 continue
             ftype, size_s, mtime_s, name = parts
+            if _ambiguous_file_path(name):
+                entries.skipped_names += 1
+                continue
             entry = {
                 "name": name,
                 "type": "l" if ftype == "L" else ftype,
@@ -4462,6 +4490,8 @@ class SSHSession(object):
         they mean it. Symlinks are unlinked, never followed — hence the
         `! -L` guard, without which a link to a directory would send
         rmdir at the link's target."""
+        if _ambiguous_file_path(abs_path):
+            return False, _UNADDRESSABLE_NAME
         if not self._mux_ready():
             return False, "control socket not ready"
 
@@ -4507,6 +4537,8 @@ class SSHSession(object):
         showing) already exists, and refusing to create intermediate
         levels keeps a fat-fingered path from quietly making a tree.
         Returns (ok, error_string)."""
+        if _ambiguous_file_path(abs_path):
+            return False, _UNADDRESSABLE_NAME
         if not self._mux_ready():
             return False, "control socket not ready"
 
@@ -4533,6 +4565,8 @@ class SSHSession(object):
         an attacker-chosen absolute path (the HTTP layer also rejects a
         new_name containing '/'). Refuses to clobber an existing target.
         Returns (ok, error_string)."""
+        if _ambiguous_file_path(abs_path) or _ambiguous_file_path(new_name):
+            return False, _UNADDRESSABLE_NAME
         if not self._mux_ready():
             return False, "control socket not ready"
 
@@ -4545,7 +4579,32 @@ class SSHSession(object):
             'D=${S%/*}; [ -n "$D" ] || D=/; '
             'if [ ! -e "$S" ] && [ ! -L "$S" ]; then exit 3; fi; '
             'if [ -e "$D/$N" ] || [ -L "$D/$N" ]; then exit 4; fi; '
-            'mv -- "$S" "$D/$N" || exit 5'
+            'cd -- "$D" || exit 5; '
+            'if [ -d "$S" ] && [ ! -L "$S" ]; then '
+              # Reserve this exact directory entry. GNU and BusyBox mv -T
+              # replace an empty directory. BSD's rename(2) does the same.
+              'mkdir -- "./$N" || { '
+                '[ -e "./$N" ] || [ -L "./$N" ] || exit 5; exit 4; }; '
+              'if LC_ALL=C mv -T -- "$S" "./$N"; then exit 0; fi; '
+              'if command -v perl >/dev/null 2>&1; then '
+                'perl -e \'rename($ARGV[0], $ARGV[1]) or die "$!\\n"\' -- "$S" "./$N" && exit 0; '
+              'elif command -v python3 >/dev/null 2>&1; then '
+                'python3 -c \'import os,sys; os.rename(*sys.argv[1:])\' "$S" "./$N" && exit 0; '
+              # Plain mv after rmdir would reopen the collision race.
+              'else rmdir -- "./$N" || exit 5; exit 6; fi; '
+              'rmdir -- "./$N"; exit 5; '
+            'else '
+              # A symlink to a missing entry in our private empty directory
+              # reserves the name even on filesystems without hardlinks.
+              # Its target gives ENOENT on BusyBox too (a self-link gives
+              # ELOOP, which BusyBox mv treats as a fatal stat failure).
+              'marker=$(mktemp -d ./.websh-rename.XXXXXXXX) || exit 5; '
+              'if ln -s -- "$marker/$N" . 2>/dev/null || '
+                  '{ [ ! -e "./$N" ] && [ ! -L "./$N" ] && (set -C; : > "./$N") 2>/dev/null; }; then '
+                'mv -f -- "$S" "./$N"; rc=$?; [ "$rc" = 0 ] || rm -- "./$N"; '
+                'rmdir -- "$marker"; [ "$rc" = 0 ] || exit 5; '
+              'else rmdir -- "$marker"; [ -e "./$N" ] || [ -L "./$N" ] || exit 5; exit 4; fi; '
+            'fi'
         )
         proc, err = self._mux_run(remote_cmd, 10, "rename timeout")
         if err:
@@ -4556,6 +4615,14 @@ class SSHSession(object):
             return False, "no such file or directory"
         if proc.returncode == 4:
             return False, "a file with that name already exists"
+        if proc.returncode == 6:
+            # No rename(2) helper. Retain the remote error if mv understood
+            # -T but the filesystem refused this particular operation.
+            if not proc.stderr.strip() or re.search(
+                    rb"(?i)(invalid|illegal|unknown|unrecognized|unsupported) (option|flag)|"
+                    rb"usage: mv\b|-T (is )?(not supported|unsupported)|mv: not found", proc.stderr):
+                return False, ("Safe directory rename is not supported on this host. "
+                               "It requires mv -T, Perl or Python 3.")
         return False, _remote_errno_text(
             proc.stderr, "rename failed (exit %d)" % proc.returncode)
 
@@ -4564,6 +4631,8 @@ class SSHSession(object):
         Subprocess stdout starts with a header "OK\\t<size>\\n" or
         "ERR\\t<msg>\\n" so the caller can detect failure before
         sending HTTP response headers."""
+        if _ambiguous_file_path(remote_path):
+            return None, _UNADDRESSABLE_NAME
         if not self._mux_ready():
             return None, "control socket not ready"
 
@@ -4573,7 +4642,7 @@ class SSHSession(object):
             'case "$P" in '
               '/*) F="$P";; '
               '"~") F="$HOME";; '
-              '"~/"*) F="$HOME/${P#~/}";; '
+              '"~/"*) F="$HOME/${P#*/}";; '
               '*) F="$HOME/$P";; '
             'esac; '
             'if [ -f "$F" ]; then '
@@ -7063,13 +7132,14 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": "invalid path"}, 400)
             return
 
+        declared = self.headers.get("Content-Length", "")
         try:
-            length = int(self.headers.get("Content-Length", "0"))
+            length = int(declared) if re.fullmatch(r"[0-9]+", declared) else -1
         except ValueError:
-            length = 0
+            length = -1
         body_stream = self.rfile
         ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0]
-        if ctype.strip().lower() == "application/json" and length > 0:
+        if ctype.strip().lower() == "application/json" and length >= 0:
             # A text piece: {"b64": "<base64>"}, the same bytes a raw
             # piece carries. The client falls back to it when something
             # on the user's machine blocks binary POSTs (an HTTPS-
@@ -7100,7 +7170,10 @@ class Handler(BaseHTTPRequestHandler):
                 return
             body_stream = io.BytesIO(data)
             length = len(data)
-        if length <= 0:
+        # Only an explicit first piece may create an empty file. Its
+        # normal size check and non-truncating write protect existing
+        # bytes. Missing lengths and empty legacy overwrites stay errors.
+        if length < 0 or (length == 0 and params.get("offset") != ["0"]):
             self._json({"error": "empty body"}, 400)
             return
         # `offset`: this body is one piece of the file, to be appended at
@@ -7178,18 +7251,20 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": "session not found"}, 404)
             return
         # tmp uses the same rules as the upload path. final is a basename
-        # — no slashes, no traversal, no NUL — because finalize_upload
-        # cd's into the destination and does `mv -- "$HOME/$t" "./$f"`.
+        # with no slashes, traversal or NUL. finalize_upload publishes
+        # that name in the selected directory.
         if _bad_rel_path(tmp):
             self._json({"error": "invalid tmp"}, 400)
             return
-        if (not final or len(final) > 4096
+        if (not isinstance(final, str) or not final or len(final) > 4096
                 or "/" in final or "\x00" in final or final in ("..", ".")):
             self._json({"error": "invalid final"}, 400)
             return
         # An absolute directory, including the root, with no NUL.
         # A non-string (or a relative path) is a client bug, not a request
         # to fall back to the pane's cwd - reject it rather than guess.
+        if self._refuse_undecodable(dest_dir) or self._refuse_undecodable(final):
+            return
         if dest_dir is not None and self._bad_dest_dir(dest_dir):
             self._json({"error": "invalid dir"}, 400)
             return
@@ -7275,12 +7350,17 @@ class Handler(BaseHTTPRequestHandler):
         if session is None:
             return
 
+        if not pane_cwd and self._refuse_undecodable(path):
+            return
         entries, abs_path, err = session.list_dir(path, pane_cwd=pane_cwd)
         if err:
             self._json({"error": err}, 502)
             return
         session.last_activity = time.time()
-        self._json({"path": abs_path, "entries": entries})
+        reply = {"path": abs_path, "entries": entries}
+        if getattr(entries, "skipped_names", 0):
+            reply["skipped_names"] = entries.skipped_names
+        self._json(reply)
 
     def _rm(self):
         """POST /api/rm {session_id, path}
@@ -7324,15 +7404,9 @@ class Handler(BaseHTTPRequestHandler):
         self._json({"ok": True, "already_gone": True} if gone else {"ok": True})
 
     def _refuse_undecodable(self, path):
-        """list_dir decodes remote names that are not valid UTF-8 with
-        U+FFFD replacements, so such a row can never name its file again:
-        a delete used to find nothing and report "already deleted" with
-        the file still there, rename said 404, download "not found". Say
-        what is actually wrong instead. Returns True when refused."""
-        if isinstance(path, str) and "\ufffd" in path:
-            self._json({"error": "this name is not valid UTF-8 and cannot "
-                        "be handled here - use the terminal",
-                        "code": "undecodable_name"}, 400)
+        """Reject ambiguous paths from cached listings before dispatch."""
+        if _ambiguous_file_path(path):
+            self._json({"error": _UNADDRESSABLE_NAME, "code": "undecodable_name"}, 400)
             return True
         return False
 
@@ -7373,6 +7447,8 @@ class Handler(BaseHTTPRequestHandler):
         sid = body.get("session_id", "")
         path = body.get("path", "")
         # The new directory's own name must be a real name, not . / ..
+        if self._refuse_undecodable(path):
+            return
         if self._bad_abs_path(path) or self._bad_name(path.rstrip("/").rsplit("/", 1)[-1]):
             self._json({"error": "invalid path"}, 400)
             return
@@ -7406,7 +7482,7 @@ class Handler(BaseHTTPRequestHandler):
         if self._bad_abs_path(path):
             self._json({"error": "invalid path"}, 400)
             return
-        if self._refuse_undecodable(path):
+        if self._refuse_undecodable(path) or self._refuse_undecodable(name):
             return
         if self._bad_name(name):
             self._json({"error": "invalid name"}, 400)

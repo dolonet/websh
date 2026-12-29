@@ -822,9 +822,6 @@ class TestFinalizeUpload(unittest.TestCase):
                 base64.b64encode(b".websh-tmp-abc").decode(), remote)
             self.assertIn(
                 base64.b64encode(b"file.txt").decode(), remote)
-            # `--` after rm/mv/cd protects against `-`-prefixed inputs.
-            # (mv and cd both get `--`; we don't currently use rm here.)
-            self.assertIn('mv -- "$HOME/$t"', remote)
             self.assertIn('cd -- "$cwd"', remote)
             # ssh argv: `--` must precede the host.
             self.assertIn("--", cmd)
@@ -836,29 +833,20 @@ class TestFinalizeUpload(unittest.TestCase):
             shutil.rmtree(tmpdir, ignore_errors=True)
 
     def test_falls_back_to_home_when_tmux_unavailable(self):
-        # The remote command does `[ -n "$cwd" ] || cwd="$HOME"` —
-        # we want to make sure that fallback is in the script, since
-        # tmux can fail (e.g. session was killed between connect and
-        # finalize) and we don't want the mv to end up in /.
-        tmpdir = tempfile.mkdtemp()
-        sock = os.path.join(tmpdir, "mux.sock")
-        open(sock, "w").close()
-        try:
-            s = self._fake_session(control_path=sock)
-            captured = {}
-            def fake_run(cmd, **kw):
-                captured["remote"] = cmd[-1]
-                class R:
-                    returncode = 0
-                    stdout = b""
-                    stderr = b""
-                return R()
-            with unittest.mock.patch.object(server.subprocess, "run", fake_run):
-                s.finalize_upload("t", "f")
-            self.assertIn('cwd="$HOME"', captured["remote"])
-        finally:
-            import shutil
-            shutil.rmtree(tmpdir, ignore_errors=True)
+        # The tmux session may have disappeared between staging and
+        # placement. Run the actual remote command with a failing tmux.
+        with tempfile.TemporaryDirectory() as home:
+            s = self._fake_session(tmux_cmd="false")
+            s._mux_ready = lambda: True
+            s._mux_argv = lambda cmd: ["env", "HOME=" + home, "sh", "-c", cmd]
+            with open(os.path.join(home, "staged"), "wb") as file:
+                file.write(b"content")
+            ok, path = s.finalize_upload("staged", "report.txt")
+            self.assertTrue(ok, path)
+            self.assertEqual(path, os.path.join(home, "report.txt"))
+            self.assertEqual(os.listdir(home), ["report.txt"])
+            with open(path, "rb") as file:
+                self.assertEqual(file.read(), b"content")
 
     def test_nonzero_exit_returns_error(self):
         tmpdir = tempfile.mkdtemp()
@@ -917,46 +905,13 @@ class TestFinalizeUpload(unittest.TestCase):
                 s.finalize_upload(".websh-tmp-x", evil)
             # The literal string must NOT appear — only its base64.
             self.assertNotIn(evil, captured["remote"])
-            self.assertNotIn("rm -rf", captured["remote"])
+            self.assertNotIn("rm -rf ~", captured["remote"])
             import base64
             self.assertIn(
                 base64.b64encode(evil.encode()).decode(), captured["remote"])
         finally:
             import shutil
             shutil.rmtree(tmpdir, ignore_errors=True)
-
-    def test_no_extension_increment_builds_from_original_name(self):
-        """The no-extension branch must build name(1), name(2), ... from the
-        ORIGINAL name (kept in $o), not strip a trailing "(...)" via the old
-        ${f%(*)}. The strip both mangled real parenthesized names
-        (report(final) -> report(1)) and was the wrong mechanism; building
-        from $o yields Makefile(1), Makefile(2), ... with no accumulation and
-        leaves parenthesized names intact. Behavioral coverage lives in
-        TestUploadRenameCollision; this guards the emitted server command."""
-        tmpdir = tempfile.mkdtemp()
-        sock = os.path.join(tmpdir, "mux.sock")
-        open(sock, "w").close()
-        try:
-            s = self._fake_session(control_path=sock)
-            captured = {}
-            def fake_run(cmd, **kw):
-                captured["remote"] = cmd[-1]
-                class R:
-                    returncode = 0
-                    stdout = b""
-                    stderr = b""
-                return R()
-            with unittest.mock.patch.object(server.subprocess, "run", fake_run):
-                s.finalize_upload("tmp", "Makefile")
-            remote = captured["remote"]
-            self.assertIn('o="$f"', remote)
-            self.assertIn('f="$o($n)"', remote)
-            # The fragile suffix-strip must be gone.
-            self.assertNotIn('${f%(*)}', remote)
-        finally:
-            import shutil
-            shutil.rmtree(tmpdir, ignore_errors=True)
-
 
 class TestRemoveRemoteTmp(unittest.TestCase):
     """Direct unit tests for SSHSession.remove_remote_tmp() — the
@@ -1994,9 +1949,6 @@ class TestRenameEntry(unittest.TestCase):
         self._run(0, capture=cap)
         cmd = cap["argv"][-1]
         self.assertIn('D=${S%/*}; [ -n "$D" ] || D=/', cmd)
-        self.assertIn('mv -- "$S" "$D/$N"', cmd)
-        # Refuses to clobber an existing target.
-        self.assertIn('[ -e "$D/$N" ]', cmd)
         # Both operands travel base64-encoded, never interpolated.
         self.assertNotIn("old.txt", cmd)
         self.assertNotIn("new.txt", cmd)
@@ -2523,32 +2475,6 @@ class TestUploadRenameCollision(unittest.TestCase):
     def test_no_collision_keeps_name(self):
         self.assertEqual(self._resolve([], "Makefile"), "Makefile")
 
-    def test_server_finalize_uses_fixed_loop(self):
-        s = server.SSHSession.__new__(server.SSHSession)
-        s.persistent = True
-        s.slot_id = "ok"
-        s._control_path = "/tmp/fake.sock"
-        s._host = "host.example"
-        s.tmux_cmd = "tmux"
-        calls = []
-
-        def fake_run(cmd, **kw):
-            calls.append(cmd)
-
-            class R:
-                returncode = 0
-                stdout = b"/home/a/f"
-                stderr = b""
-            return R()
-
-        with unittest.mock.patch("os.path.exists", return_value=True), \
-             unittest.mock.patch.object(server.subprocess, "run", fake_run):
-            s.finalize_upload(".websh-tmp-x", "report(final)")
-        remote = calls[0][-1]
-        self.assertIn('o="$f"', remote)
-        self.assertNotIn('${f%(*)}', remote)
-
-
 class TestTmuxCapture(unittest.TestCase):
     """SSHSession.tmux_capture() must bound the captured scrollback so a
     huge tmux history can't be buffered whole into server RAM."""
@@ -3056,6 +2982,64 @@ class TestSideChannelSnippetsExecuted(unittest.TestCase):
             self.assertEqual(sorted(os.listdir(dest)), ["a(1).txt", "a.txt"], sh)
             shutil.rmtree(dest)
 
+    def test_collisions_keep_original_parentheses_and_siblings(self):
+        for sh in self.SHELLS:
+            with self.subTest(shell=sh):
+                dest = os.path.join(self.tmp, sh)
+                os.mkdir(dest)
+                self._touch(sh + "/report(final)", sh + "/report(final)(1)", "stage")
+                ok, result = self._finalize_in(sh, dest, "stage", "report(final)")
+                self.assertTrue(ok, result)
+                self.assertEqual(result, os.path.join(dest, "report(final)(2)"))
+                self.assertEqual(len(os.listdir(dest)), 3)
+                ok, reason = self._session(sh).rename_entry(result, "renamed")
+                self.assertTrue(ok, reason)
+                self.assertTrue(os.path.isfile(os.path.join(dest, "renamed")))
+                self.assertFalse(os.path.exists(os.path.join(self.tmp, "renamed")))
+
+    def test_upload_keeps_dangling_link(self):
+        link = os.path.join(self.tmp, "report.txt")
+        os.symlink("missing", link)
+        self._touch("stage")
+        ok, result = self._finalize_in("sh", self.tmp, "stage", "report.txt")
+        self.assertTrue(ok, result)
+        self.assertTrue(os.path.islink(link), "the pre-existing link must survive")
+        self.assertEqual(result, os.path.join(self.tmp, "report(1).txt"))
+
+    def test_concurrent_uploads_keep_both_sets_of_bytes(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from pathlib import Path
+
+        root = Path(self.tmp)
+        dest = root / "dest"
+        dest.mkdir()
+        for name in ("one", "two"):
+            (root / name).write_text(name)
+        # Synchronize legacy check-then-move writers at their final move.
+        # A writer that has reserved the destination can proceed on timeout.
+        mv = root / "mv"
+        mv.write_text("""#!/bin/sh
+touch "$HOME/arrived.$$"
+for i in $(seq 1 100); do
+    test "$(ls "$HOME"/arrived.* | wc -l)" -ge 2 && break
+    sleep .01
+done
+exec %s "$@"
+""" % shlex.quote(shutil.which("mv")))
+        mv.chmod(0o700)
+        start = threading.Barrier(2)
+        def upload(name):
+            session = self._session("sh")
+            start.wait(5)
+            return session.finalize_upload(name, "report.txt", str(dest))
+        with unittest.mock.patch.dict(os.environ, HOME=self.tmp,
+                                      PATH=self.tmp + os.pathsep + os.environ["PATH"]):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                replies = list(pool.map(upload, ("one", "two")))
+        self.assertTrue(all(ok for ok, _ in replies), replies)
+        self.assertEqual({p.name for p in dest.iterdir()}, {"report.txt", "report(1).txt"})
+        self.assertEqual([Path(path).read_text() for _, path in replies], ["one", "two"])
+
     def test_finalize_into_a_missing_directory_says_why(self):
         for sh in self.SHELLS:
             self._touch(".websh-tmp-3")
@@ -3084,6 +3068,50 @@ class TestSideChannelSnippetsExecuted(unittest.TestCase):
             self.assertEqual(server._side_channel_status(err), 403, sh)
             shutil.rmtree(dest)
             os.remove(os.path.join(self.tmp, ".websh-tmp-4"))
+
+    @unittest.skipIf(os.geteuid() == 0, "root ignores directory permissions")
+    def test_directory_rename_reports_permission_denied(self):
+        parent = os.path.join(self.tmp, "readonly")
+        source = os.path.join(parent, "folder")
+        os.makedirs(source)
+        os.chmod(parent, 0o555)
+        try:
+            ok, reason = self._session("sh").rename_entry(source, "renamed")
+        finally:
+            os.chmod(parent, 0o755)
+        self.assertFalse(ok)
+        self.assertEqual(server._side_channel_status(reason), 403, reason)
+        self.assertTrue(os.path.isdir(source))
+        self.assertEqual(os.listdir(parent), ["folder"])
+
+    def test_directory_rename_on_a_minimal_host_preserves_the_reason(self):
+        from pathlib import Path
+        # No Perl or Python fallback. A plain mv could move the source
+        # *inside* the reserved directory and report false success.
+        tools = Path(self.tmp) / "bin"
+        tools.mkdir()
+        for name in ("sh", "base64", "mkdir", "rmdir", "rm"):
+            (tools / name).symlink_to(shutil.which(name))
+        source = Path(self.tmp) / "folder"
+        source.mkdir()
+        (source / "keep").write_text("original")
+        target = Path(self.tmp) / "renamed"
+        for message, pattern in (("mv: illegal option -- T", r"safe|support|mv -T|[Pp]erl|[Pp]ython"),
+                                 ("mv: cannot move: Permission denied", "Permission denied"),
+                                 ("mv: cannot move: Operation not supported", "Operation not supported")):
+            with self.subTest(message=message):
+                mv = tools / "mv"
+                mv.write_text("#!/bin/sh\n"
+                              "if [ \"$1\" != -T ]; then echo unexpected > plain-move; fi\n"
+                              "echo '" + message + "' >&2\nexit 1\n")
+                mv.chmod(0o755)
+                with unittest.mock.patch.dict(os.environ, PATH=str(tools)):
+                    ok, reason = self._session("sh").rename_entry(str(source), "renamed")
+                self.assertFalse(ok)
+                self.assertEqual((source / "keep").read_text(), "original")
+                self.assertFalse(target.exists(), "no empty reservation left behind")
+                self.assertFalse((Path(self.tmp) / "plain-move").exists())
+                self.assertRegex(reason, pattern)
 
     def test_rename_refuses_to_clobber_and_stays_in_dir(self):
         for sh in self.SHELLS:

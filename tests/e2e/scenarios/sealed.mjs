@@ -96,11 +96,14 @@ export async function run({ b, t, port }) {
     await within(b.ev(`(() => { const p = Object.values(panes)[${i}]; handleUpload(p.id, { files: [window._sf], value: '' }); return 1; })()`), 20000, 'starting the upload');
     const banner = () => within(b.ev(`(() => { const p = Object.values(panes)[${i}];
       const e = p.el.querySelector('[data-upload-progress] .upload-progress-text'); return e ? e.textContent : ''; })()`), 20000, 'reading the upload banner');
-    const done = await until(async () => /Saved to|Upload complete|Upload failed/.test(await banner()), 60000);
+    const done = await until(async () => /Saved to|Upload failed/.test(await banner()), 60000);
     const text = await banner();
-    t.ok(done >= 0 && /Saved to|Upload complete/.test(text), 'upload finished: ' + JSON.stringify(text));
+    t.ok(done >= 0 && /Saved to/.test(text), 'upload finished: ' + JSON.stringify(text));
     const dest = (text.match(/Saved to (\S+)/) || [])[1] || path.join(os.homedir(), name);
     const local = dest.replace(/^~(?=\/)/, os.homedir());
+    if (cfg.host === '127.0.0.1') {
+      t.ok(await until(() => fs.existsSync(local), 10000) >= 0, 'file appears on the disposable SSH target');
+    }
     if (fs.existsSync(local)) {
       const got = createHash('sha256').update(fs.readFileSync(local)).digest('hex');
       t.ok(fs.statSync(local).size === size, `size on disk ${fs.statSync(local).size} = ${size}`);

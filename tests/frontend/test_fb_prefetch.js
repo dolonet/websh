@@ -150,7 +150,13 @@ async function fixture(fn){
   if(mutation==='upload'){
    // The transfer completing while the panel is closed must invalidate
    // its retained result too; no foreground reload exists to hide a bug.
-   w.closeFb();srv.files['synthetic-tmp']=new Uint8Array([1]);p.upload={sid:p.sid,destDir:'/one',currentTmp:'synthetic-tmp',currentFile:'uploaded',staged:[],placed:[]};await w.finalizeUploadedFile(p);w.finishUpload(p,true);w.showFileBrowser(p.id);
+   w.closeFb();
+   srv.files['synthetic-tmp']=new Uint8Array([1]);
+   const upload=p.upload={sid:p.sid,destDir:'/one',currentTmp:'synthetic-tmp',currentFile:'uploaded',staged:[],placed:[]};
+   await w.finalizeUploadedFile(p);
+   ok(upload.placed[0]==='/one/uploaded','the original session confirmed placement before reopening');
+   w.finishUpload(p,true);
+   w.showFileBrowser(p.id);
   }
   const fresh=await until(()=>pending.length===1,1000);
   ok(fresh,mutation+' invalidates the successful listing');if(!fresh)return;

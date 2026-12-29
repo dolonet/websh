@@ -9,6 +9,7 @@ real server.py. session_id=gone answers 404, so the smoke can check
 that the proxy forwards backend status codes. Listens on the Unix
 socket given as argv[1], as server.py does under the PHP proxy.
 """
+import hashlib
 import json
 import os
 import time
@@ -66,6 +67,11 @@ class Echo(BaseHTTPRequestHandler):
         status = 200
         if self.path.split("?")[0] == "/api/ping":
             body = json.dumps({"ok": True, "version": "stub"}).encode()
+        elif query.get("digest") == ["1"]:
+            n = int(self.headers.get("Content-Length") or 0)
+            data = self.rfile.read(n)
+            body = json.dumps({"method": self.command, "path": parsed.path,
+                               "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}).encode()
         elif "session_id=gone" in self.path:
             status = 404
             body = json.dumps({"error": "session not found"}).encode()

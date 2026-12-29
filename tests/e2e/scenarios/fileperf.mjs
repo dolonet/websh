@@ -9,23 +9,34 @@ async function exerciseLargeListing() {
  const list=document.getElementById('fbList'),filter=document.getElementById('fbFilter');
  const row=name=>list.querySelector('[data-name="'+name+'"]');
  const frame=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve())));
- const first='file-00000',last='file-02499',middle='file-01234';
+ // The default sort is newest first. If creation spans two seconds,
+ // file-00000 may be far outside the viewport. Exercise the actual
+ // ends of the list and check the entire fixture independently.
+ const names=[...list.querySelectorAll('.fb-row[data-type="f"]')].map(r=>r.dataset.name);
+ const present=new Set(names);
+ if(names.length!==2500||!names.every((_,i)=>present.has('file-'+String(i).padStart(5,'0'))))
+   throw Error('large listing must contain each of the 2500 fixture files exactly once');
+ const first=names[0],last=names.at(-1),middle=names[1234];
  const large=()=>list.querySelectorAll('*').length;
  const counts=[large()];
  row(first).querySelector('.fb-ck').click();
  filter.focus();
  list.scrollTop=list.scrollHeight;await frame();
  counts.push(large());
- const releasedTop=!row('file-00001').querySelector('.fb-ck');
+ const releasedTop=!row(names[1]).querySelector('.fb-ck');
  row(last).querySelector('.fb-ck').click();
+ const lastChecked=row(last).querySelector('.fb-ck').checked;
  filter.focus();
  list.scrollTop=0;await frame();
  counts.push(large());
- const releasedEnd=!row('file-02498').querySelector('.fb-ck');
- const selected=row(first).querySelector('.fb-ck').checked &&
+ const releasedEnd=!row(names.at(-2)).querySelector('.fb-ck');
+ // fbSelected returns the visible selection in displayed order.
+ const selected=lastChecked && row(first).querySelector('.fb-ck').checked &&
    fbSelected('f').map(item=>item.name).join() === [first,last].join();
  filter.value=middle;filter.dispatchEvent(new Event('input',{bubbles:true}));await frame();
- const filtered=fbSelected().length===0 && row(middle).querySelector('[data-fb-ren]')?.getAttribute('aria-label')==='Rename '+middle;
+ const shown=list.querySelectorAll('.fb-row[data-type="f"]:not(.fb-hide)');
+ const filtered=shown.length===1 && shown[0]===row(middle) && fbSelected().length===0 &&
+   row(middle).querySelector('[data-fb-ren]')?.getAttribute('aria-label')==='Rename '+middle;
  filter.value='';filter.dispatchEvent(new Event('input',{bubbles:true}));await frame();
  return {counts,releasedTop,releasedEnd,selected,filtered};
 }

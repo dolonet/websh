@@ -8758,7 +8758,12 @@ test('drag-and-drop: files dropped on a pane upload; folders and busy panes are 
   };
   drag(p.el, 'dragenter', [fileItem('a.txt')]);
   ok(p.el.classList.contains('drop-target'), 'pane highlights as a drop target');
-  ok(p.el.getAttribute('data-drop-msg') === 'Drop to upload', 'instruction shown');
+  ok(/^Drop to upload.*(\$HOME|home folder).*file browser/i.test(p.el.getAttribute('data-drop-msg')),
+     'plain SSH drop names the home folder and explains how to select a directory');
+  p.persistent = true;
+  drag(p.el, 'dragenter', [fileItem('a.txt')]);
+  ok(p.el.getAttribute('data-drop-msg') === 'Drop to upload', 'tmux drop retains the pane instruction');
+  p.persistent = false;
   const ev = drag(p.el, 'drop', [fileItem('a.txt'), dirItem('src'), fileItem('b.bin')]);
   ok(ev.defaultPrevented, 'drop handled (browser does not navigate)');
   ok(!p.el.classList.contains('drop-target'), 'highlight cleared');
@@ -8980,6 +8985,38 @@ test('file browser: bulk delete asks once, then deletes one by one', async () =>
   cleanup(env);
 });
 
+for (const why of ['lost reply', 'server error']) {
+  test('file browser: bulk delete stops honestly on ' + why, async () => {
+    const env = await mkEnv(FB_PLAN(FB_ENTRIES, '/home/alice'));
+    const {win} = env;
+    try {
+      const p = await _onePane(win);
+      win.showFileBrowser(p.id);
+      await until(() => $(win, 'fbList').querySelector('[data-name="zeta.txt"]'));
+      const toasts = [], calls = [];
+      win.showToast = (text, kind) => toasts.push({text, kind});
+      const fetch = win.fetch;
+      win.fetch = (url, init) => {
+        if (new URL(url, 'http://x').searchParams.get('action') === 'rm') {
+          calls.push(JSON.parse(init.body).path);
+          if (why === 'server error') return Promise.resolve(Response.json({error: 'remote read-only volume'}, {status:502}));
+          return Promise.reject(new Error('connection closed'));
+        }
+        return fetch(url, init);
+      };
+      pick(win, 'zeta.txt'); pick(win, 'alpha.txt');
+      win.fbAskBulkDelete();
+      $(win, 'fbSelActs').querySelector('.armed').click();
+      await until(() => toasts.length);
+      ok(calls.length === 1 && toasts.length === 1, 'one request and one summary');
+      ok(/0/.test(toasts[0].text) && !/-1/.test(toasts[0].text), 'zero confirmed deletions');
+      ok(/unknown|unconfirm|uncertain|could not confirm/i.test(toasts[0].text), 'marks the uncertain result');
+      if (why === 'server error')
+        ok(toasts[0].text.includes('remote read-only volume'), 'preserves the server reason: ' + toasts[0].text);
+    } finally { cleanup(env); }
+  });
+}
+
 test('file browser: bulk delete stops when the server says rate-limited', async () => {
   let n = 0;
   const plan = FB_PLAN(FB_ENTRIES, '/home/alice').map(e => e.action === 'rm'
@@ -8997,6 +9034,7 @@ test('file browser: bulk delete stops when the server says rate-limited', async 
   Array.from($(win, 'fbSelActs').querySelectorAll('button'))
     .find(b => /^Delete 3$/.test(b.textContent)).click();
   await sleep(80);
+  ok(toasts.length === 1, 'single final notification');
   ok(n === 2, 'stopped hammering after the refusal; got ' + n + ' calls');
   const warn = toasts.find(t => t[0] === 'warn');
   ok(warn && /deleted 1 of 3/.test(warn[1]),
