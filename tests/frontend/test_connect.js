@@ -2264,6 +2264,25 @@ test('multi-tab: storage event on websh_connections re-renders saved list', asyn
   cleanup(env);
 });
 
+test('vault: two tabs first saving together can decrypt both credentials after reload', async () => {
+  const plan = () => [{action: 'config', response: {restrict_hosts: false, vault_enabled: true, connections: []}}];
+  const [a, b, fresh] = await Promise.all([mkEnv(plan()), mkEnv(plan()), mkEnv(plan())]);
+  try {
+    const shared = new IDBFactory();
+    for (const env of [a, b, fresh]) env.win.indexedDB = shared;
+    const dest = {host: 'test', port: 22, username: 'test'};
+    const tabs = [a, b], ids = ['A'.repeat(26), 'B'.repeat(26)];
+    const blobs = await Promise.all(tabs.map((env, i) =>
+      env.win.encryptCredentials({password: 'sample' + i}, ids[i], dest)));
+    ok(blobs[0].vault_id === blobs[1].vault_id, 'both credentials are in the same vault');
+    for (let i = 0; i < 2; i++) {
+      const v = blobs[i];
+      const plain = await fresh.win.decryptCredentials(v.iv, v.ct, ids[i], dest);
+      ok(plain.password === 'sample' + i, 'a freshly loaded tab can open credential ' + i);
+    }
+  } finally { [a, b, fresh].forEach(cleanup); }
+});
+
 test('multi-tab: storage event with null key (clear) is ignored', async () => {
   const plan = [{action: 'config', response: {restrict_hosts: false, connections: [],
                                                 vault_enabled: true}}];
@@ -2562,43 +2581,24 @@ test('two persistent panes to a long host never share a tmux slot', async () => 
   cleanup(env);
 });
 
-test('config fetch failing at boot never makes a live vault card deletable', async () => {
-  // The config-failure path rendered the saved list while the key cache
-  // still held its declaration-time false: every vault card showed
-  // "no key", and one click - meant to connect - deleted the credential
-  // locally and on the server, although K was intact in IndexedDB.
-  const env = await mkEnv([{action: 'config', response: {restrict_hosts: false,
-                                                        connections: [], vault_enabled: true}}]);
-  const win = env.win;
-  await win.eval('_idbPut("K", new Uint8Array(32))');      // the key IS there
-  win.localStorage.setItem('websh_connections', JSON.stringify([
-    {name: 'prod db', conn_id: 'P'.repeat(26), host: 'db', port: 22,
-     user: 'u', auth: 'pw', persistent: false}]));
-  // Boot again with /api/config unreachable.
-  const log = [];
-  win.fetch = (url) => {
-    const a = new URL(url, 'http://x/').searchParams.get('action');
-    log.push(a);
-    return a === 'config' ? Promise.reject(new TypeError('Failed to fetch'))
-                          : Promise.resolve({json: () => Promise.resolve({})});
-  };
-  win.eval('_idbHasKeyCache = false; loadServerConfig()');
-  await sleep(80);
-  const row = win.document.querySelector('.sv');
-  ok(row && !row.classList.contains('nokey'), 'card painted with its real state');
-  // Even if a stale render marks it, the click re-checks before deleting.
-  win.eval('_idbHasKeyCache = false; renderSaved()');
-  let connected = 0;
-  win.connectSaved = () => { connected++; };
-  win.document.querySelector('.sv').click();
-  await sleep(40);
-  ok(!log.includes('save_delete'), 'nothing deleted on the server; got ' + log);
-  ok(JSON.parse(win.localStorage.getItem('websh_connections')).length === 1, 'card kept');
-  ok(connected === 1, 'the click connects instead');
-  cleanup(env);
+test('a stale key cache cannot make a live vault card deletable', async () => {
+  const env = await mkEnv(statePlan());
+  const {win, log} = env;
+  try {
+    await _seedVaultCard(win);
+    win.invalidateVaultCache();
+    win.renderSaved();
+    let connected = 0;
+    win.connectSaved = () => { connected++; };
+    win.document.querySelector('.sv').click();
+    await until(() => connected || log.some(e => e.action === 'save_delete'));
+    ok(!log.some(e => e.action === 'save_delete'), 'nothing deleted on the server');
+    ok(stateCards(win).length === 1, 'card kept');
+    ok(connected === 1, 'the click connects after a fresh successful read');
+  } finally { cleanup(env); }
 });
 
-test('no-key state: click on no-key row deletes (no /api/connect)', async () => {
+test('no-key state: only the Delete button removes an orphan (no /api/connect)', async () => {
   let connectCalls = 0;
   const plan = [
     {action: 'config', response: {restrict_hosts: false, connections: [],
@@ -2627,9 +2627,13 @@ test('no-key state: click on no-key row deletes (no /api/connect)', async () => 
     if (url.indexOf('save_delete') !== -1) capturedUrl = url;
     return originalFetch(url, init);
   };
-  // Click the row (NOT the delete button) — no-key routes to delete.
+  // A click intended to connect must not delete even a genuine orphan.
   win.document.querySelector('.sv').click();
-  await sleep(60);
+  await win._idbGet('K');
+  ok(!capturedUrl && stateCards(win).length === 1, 'click on the orphan keeps it');
+  const del = win.document.querySelector('.sv .del');
+  if (del) del.click();
+  await until(() => capturedUrl);
   ok(connectCalls === 0, '/api/connect was NOT called; got ' + connectCalls);
   ok(capturedUrl && capturedUrl.indexOf('vault_id=' + realVaultId) !== -1,
      'save_delete URL carried the IDB-resident vault_id; got ' + capturedUrl);
@@ -4045,12 +4049,19 @@ test('manual pane F5 with gap: secrets keep their keys through renumbering and a
   ok(toasts1.length === 0,
      'first F5: no missing-creds toast; got ' + toasts1.length);
 
-  // saveSessions runs inside connectPane on success — manifest now keyed
-  // by {p1, p2}. Verify before driving the second F5.
-  const manifestPost = JSON.parse(win.localStorage.getItem('websh_panes'));
+  // F5 uses this tab's renumbered panes. The shared template can keep
+  // the old IDs when the destinations and split have not changed.
+  const manifestPost = JSON.parse(win.sessionStorage.getItem('websh_panes'));
   const keysPost = Object.keys(manifestPost.panes).sort();
   ok(JSON.stringify(keysPost) === JSON.stringify(['p1', 'p2']),
-     'manifest re-keyed by saveSessions; got keys=' + keysPost.join(','));
+     'tab manifest re-keyed by saveSessions; got keys=' + keysPost.join(','));
+  const shared = JSON.parse(win.localStorage.getItem('websh_panes'));
+  for (const m of [manifestPost, shared]) {
+    const split = m.tabs[0].layout;
+    ok(m.tabs.length === 1 && Object.keys(m.panes).length === 2 &&
+       m.panes[split.a.pane]?.host === 'h1' && m.panes[split.b.pane]?.host === 'h3',
+       'both manifests keep the h1/h3 split and resolve its two leaves');
+  }
 
   const next = snapshotStorage(win);
   cleanup(env);
@@ -4229,6 +4240,545 @@ async function _seedVaultCard(win) {
   win.eval('renderSaved()');
   return {vault_id, vault_key, conn_id};
 }
+
+// The same display name can refer to several SSH destinations. Drive the
+// form so this covers both automatic names and user-specified labels.
+function statePlan(extra = []) {
+  let n = 0;
+  return [
+    {action: 'config', response: {connections: [], restrict_hosts: false, vault_enabled: true}},
+    ...extra,
+    {action: 'connect', response: b => ({session_id: 'state-' + (++n), alive: true,
+      persistent: !!b.persistent, slot_id: b.persistent ? 'stable-slot-' + n : null})},
+    {action: 'save', response: {}},
+    {action: 'save_delete', response: {}},
+    ...TAB_PLAN().filter(x => x.action !== 'config' && x.action !== 'connect'),
+  ];
+}
+
+const stateCards = win => JSON.parse(win.localStorage.getItem('websh_connections') || '[]');
+
+async function saveFromForm(env, {user = 'u', host = 'box.test', port = 22, name = '', persistent = false}) {
+  const {win, log} = env;
+  if (paneList(win).length) press(win, $(win, 'tabNew'));
+  $(win, 'iH').value = host;
+  $(win, 'iP').value = port;
+  $(win, 'iU').value = user;
+  $(win, 'iPw').value = 'demo-password';
+  $(win, 'iPersistent').checked = persistent;
+  $(win, 'iName').value = name;
+  $(win, 'iSave').checked = true;
+  const start = log.length;
+  win.doConnect();
+  if (!await until(() => paneList(win).some(p => p.pendingSave && p.sid)))
+    throw Error('connection did not reach the pending save stage');
+  const pane = paneList(win).find(p => p.pendingSave && p.sid);
+  pane.connectedAt = Date.now() - 3000;
+  win.handleOutputPayload(pane, {alive: true, data: ''});
+  if (!await until(() => {
+    const sent = log.slice(start).find(e => e.action === 'save');
+    return sent && stateCards(win).some(c => c.conn_id === sent.body.conn_id);
+  })) throw Error('saved card did not appear');
+  return pane;
+}
+
+for (const [label, name, second] of [
+  ['automatic names, two ports', '', {port: 2222}],
+  ['same label, two ports', 'Prod', {port: 2222}],
+  ['same label, two hosts', 'Prod', {host: 'other.test'}],
+  ['same label, two users', 'Prod', {user: 'deploy'}],
+]) {
+  test('browser state: independent vault cards for ' + label, async () => {
+    const env = await mkEnv(statePlan());
+    try {
+      await saveFromForm(env, {name});
+      await saveFromForm(env, {name, ...second});
+      const saved = env.log.filter(e => e.action === 'save').map(e => e.body);
+      const cards = stateCards(env.win);
+      ok(saved.length === 2 && cards.length === 2 && saved.every(b => cards.some(c =>
+        c.conn_id === b.conn_id && c.host === b.host && c.port === b.port && c.user === b.username)),
+        label + ': both destinations stay in the list');
+      ok(!env.log.some(e => e.action === 'save_delete'), label + ': no credential deletion request');
+    } finally { cleanup(env); }
+  });
+}
+
+test('browser state: transient key read failure keeps the card and offers retry', async () => {
+  const env = await mkEnv(statePlan());
+  const {win, log} = env;
+  try {
+    const {conn_id} = await _seedVaultCard(win);
+    const read = win._idbGet;
+    win.invalidateVaultCache();
+    win._idbGet = key => key === 'K' ? Promise.reject(Error('temporary read error')) : read(key);
+    await win._refreshIdbHasKey();
+    win.renderSaved();
+    win.document.querySelector('.sv').click();
+    const warning = () => win.document.querySelector('#toastHost .toast, #err.on, .sv [role="alert"]');
+    await until(() => warning() || log.some(e => e.action === 'save_delete'));
+    ok(stateCards(win).some(c => c.conn_id === conn_id), 'failed key read keeps the local card');
+    ok(!log.some(e => e.action === 'save_delete' || e.action === 'connect'),
+       'failed key read neither deletes the remote credential nor tries SSH');
+    ok(warning() && /retry|try again|again later/i.test(warning().textContent),
+       'a transient key failure invites retry');
+    win._idbGet = read;
+    const row = win.document.querySelector('.sv');
+    if (row) row.click();
+    ok(row && await until(() => paneList(win).some(p => p.conn_id === conn_id && p.sid)),
+       'the same card connects when key reads recover');
+  } finally { cleanup(env); }
+});
+
+for (const change of ['read fails', 'rows reordered', 'row removed']) {
+  test('browser state: editing a vault card when ' + change, async () => {
+    const env = await mkEnv(statePlan());
+    const {win} = env;
+    try {
+      await _seedVaultCard(win);
+      const [a] = stateCards(win);
+      const b = {...a, name: 'Other', conn_id: 'B'.repeat(26), host: 'other.test'};
+      const put = rows => win.localStorage.setItem('websh_connections', JSON.stringify(rows));
+      put([a, b]);
+      win.renderSaved();
+      win.document.querySelector('.sv .edit').click();
+      win.document.querySelector('.e-name').value = 'Updated';
+      // Another window changed the list while this editor was open,
+      // before its storage event reached the page.
+      if (change === 'rows reordered') put([b, a]);
+      if (change === 'row removed') put([b]);
+      if (change === 'read fails') {
+        const get = win.Storage.prototype.getItem;
+        win.Storage.prototype.getItem = function(k) {
+          if (k === 'websh_connections') {
+            win.Storage.prototype.getItem = get;
+            throw new win.DOMException('temporary error', 'SecurityError');
+          }
+          return get.call(this, k);
+        };
+      }
+      win.document.querySelector('.sv-save').click();
+      const cards = stateCards(win);
+      ok(cards.some(c => c.conn_id === b.conn_id && c.name === b.name && c.host === b.host),
+         change + ': the unrelated card is intact');
+      const target = cards.filter(c => c.conn_id === a.conn_id);
+      if (change === 'row removed') ok(!target.length, 'editing cannot resurrect a removed card');
+      else ok(target.length === 1 && target[0].name === (change === 'read fails' ? a.name : 'Updated'),
+              change + ': the edit follows the card ID and requires a readable list');
+    } finally { cleanup(env); }
+  });
+}
+
+function stateWindow({plan, local, session = {}, indexedDB, config}) {
+  const dom = new JSDOM(html, {runScripts: 'outside-only', pretendToBeVisual: true,
+                               url: 'http://localhost/team/'});
+  const win = dom.window, log = [], state = {dead: false};
+  makeFakes(win);
+  _injectVaultGlobals(win);
+  if (indexedDB) win.indexedDB = indexedDB;
+  const fetch = makeFetch(plan, log, state);
+  win.fetch = (url, opts) => config && url.includes('action=config') ? config() : fetch(url, opts);
+  for (const [k,v] of Object.entries(local)) win.localStorage.setItem(k, v);
+  for (const [k,v] of Object.entries(session)) win.sessionStorage.setItem(k, v);
+  win.eval(js + EXPOSE);
+  return {dom, win, log, state};
+}
+
+for (const mode of ['HTTP 502', 'HTTP 502 with JSON', 'network failure']) {
+  test('browser state: config ' + mode + ' must not select the shared workspace', async () => {
+    const manifest = host => JSON.stringify({version: 3, active: 0,
+      tabs: [{layout: {type: 'leaf', pane: 'p1'}}],
+      panes: {p1: {via: 'manual', label: host, host, user: 'u', port: 22, auth: 'pw'}}});
+    const local = {
+      websh_panes: manifest('shared.test'),
+      websh_connections: JSON.stringify([{name: 'shared', host: 'shared.test', user: 'u', port: 22}]),
+      '/team/websh_panes': manifest('team.test')
+    };
+    let calls = 0;
+    const env = stateWindow({plan: statePlan(), local, config: async () => {
+      if (++calls === 1) {
+        if (mode === 'network failure') throw new TypeError('Network unavailable');
+        return new Response(mode === 'HTTP 502' ? '<html>Bad gateway</html>' :
+          JSON.stringify({error: 'Bad gateway'}), {status: 502});
+      }
+      return Response.json({connections: [], restrict_hosts: false, isolate_storage: true});
+    }});
+    const {win, log} = env;
+    try {
+      const connected = () => log.filter(x => x.action === 'connect');
+      const restored = host => paneList(win).some(p => p.host === host);
+      await until(() => connected().length || win.document.querySelector('.sv, #err.on, .toast'), 4000);
+      ok(!win.document.querySelector('.sv') && !connected().some(x => x.body.host === 'shared.test'),
+         mode + ': no shared cards shown or shared SSH attempt made');
+      const message = win.document.querySelector('#err.on, .toast, [role="alert"]:not(.h)');
+      ok(message && /config|retry|try again|502|network/i.test(message.textContent),
+         mode + ': the user sees the configuration problem');
+      await until(() => restored('team.test'), 6500);
+      ok(calls > 1 && restored('team.test') && !restored('shared.test') && !connected().length,
+         mode + ': retry restores only the scoped host and waits for credentials');
+      ok(win.localStorage.getItem('websh_panes') === local.websh_panes,
+         mode + ': the shared workspace remains untouched');
+    } finally { cleanup(env); }
+  });
+}
+
+for (const state of ['broken JSON', 'null row', 'temporary read failure']) {
+  test('browser state: confirmed sign-out with ' + state, async () => {
+    const env = await mkEnv(statePlan());
+    const {win} = env;
+    try {
+      await _seedVaultCard(win);
+      const storage = 'websh_connections';
+      if (state !== 'temporary read failure')
+        win.localStorage.setItem(storage, state === 'broken JSON' ? '{' : '[null]');
+      win.openSignOutModal();
+      $(win, 'signOutInput').value = 'DELETE';
+      $(win, 'signOutInput').dispatchEvent(new win.Event('input', {bubbles:true}));
+      if (state === 'temporary read failure') {
+        const get = win.Storage.prototype.getItem;
+        win.Storage.prototype.getItem = function(k) {
+          if (k === storage) throw new win.DOMException('temporary error', 'SecurityError');
+          return get.call(this, k);
+        };
+        try { await win.confirmSignOut(); }
+        finally { win.Storage.prototype.getItem = get; }
+        ok(await win._idbGet('K') && stateCards(win).length === 1,
+           'transient failure retains the key and cards');
+        ok(!$(win, 'signOutConfirm').disabled && /retry/i.test($(win, 'signOutStatus').textContent),
+           'retry stays available after an inaccessible read');
+      }
+      await win.confirmSignOut();
+      ok(!await win._idbGet('K') && !await win._idbGet('vault_id'), state + ': key and vault id cleared');
+      const raw = win.localStorage.getItem(storage);
+      ok(!raw || raw === '[]', state + ': cleared local cards');
+    } finally { cleanup(env); }
+  });
+}
+
+test('browser state: delete one indistinguishable legacy card only while the list is unchanged', async () => {
+  const env = await mkEnv(statePlan());
+  const {win} = env;
+  try {
+    const base = {name: 'office', host: 'a.test', port: 22, user: 'alice'};
+    const other = {...base, host:'b.test'};
+    win.saveSaved([base, base]);
+    win.renderSaved();
+    win.document.querySelector('.sv .del').click();
+    ok(stateCards(win).length === 1, 'delete removes one of the identical rows');
+    win.saveSaved([base, base]);
+    win.renderSaved();
+    win.saveSaved([other, base, base]);
+    win.document.querySelector('.sv .del').click();
+    ok(JSON.stringify(stateCards(win)) === JSON.stringify([other, base, base]),
+       'a concurrent insertion cancels the ambiguous deletion');
+  } finally { cleanup(env); }
+});
+
+test('browser state: editing legacy cards cannot create a duplicate', async () => {
+  const env = await mkEnv(statePlan());
+  const {win} = env;
+  try {
+    const base = {name:'office', host:'a.test', port:22, user:'alice'};
+    win.saveSaved([base, {...base, name:'home'}]);
+    win.renderSaved();
+    win.document.querySelector('.sv .edit').click();
+    win.document.querySelector('.e-name').value = 'home';
+    win.document.querySelector('.sv-save').click();
+    ok(stateCards(win).map(c => c.name).join() === 'office,home', 'name collision preserves both originals');
+  } finally { cleanup(env); }
+});
+
+test('browser state: another window switching active tabs does not block saving', async () => {
+  const env = await mkEnv(statePlan());
+  const {win} = env;
+  try {
+    await tConnect(win, 'a.test');
+    await tNewTab(win, 'b.test');
+    const before = JSON.parse(win.localStorage.getItem('websh_panes'));
+    before.active = 1 - before.active;
+    win.localStorage.setItem('websh_panes', JSON.stringify(before));
+    await tNewTab(win, 'c.test');
+    const m = JSON.parse(win.localStorage.getItem('websh_panes'));
+    ok(m.tabs.length === 3 && Object.values(m.panes).some(p => p.host === 'c.test'),
+       'switching tabs in the other window still allows saving C');
+    ok(!/another window/i.test($(win, 'toastHost').textContent), 'no spurious conflict warning');
+  } finally { cleanup(env); }
+});
+
+function deliverStorage(win, key, newValue) {
+  const storageArea = win.localStorage;
+  const oldValue = storageArea.getItem(key);
+  if (oldValue === newValue) return;
+  if (newValue === null) storageArea.removeItem(key);
+  else storageArea.setItem(key, newValue);
+  win.dispatchEvent(new win.StorageEvent('storage', {key, oldValue, newValue, storageArea}));
+}
+
+for (const renumber of [false, true]) {
+  test('browser state: opening a fresh window does not block saving ' +
+       (renumber ? 'after closing pane 1' : 'with two manual tabs'), async () => {
+    const first = await mkEnv(statePlan());
+    const w = first.win;
+    let second;
+    try {
+      const a = await tConnect(w, 'a.test');
+      await tNewTab(w, 'b.test');
+      if (renumber) w.closePane(a.id);
+      const local = snapshotStorage(w).local;
+      second = stateWindow({plan: statePlan(), local});
+      const other = second.win;
+      await other.bootReady;
+      const count = renumber ? 1 : 2;
+      if (!await until(() => paneList(other).length === count && paneList(other).every(p => !p.connecting)))
+        throw Error('fresh window did not finish restoring panes');
+      ok(!second.log.some(entry => entry.action === 'connect'), 'no credentials cross windows');
+      deliverStorage(w, 'websh_panes', other.localStorage.getItem('websh_panes'));
+      await tNewTab(w, 'c.test');
+      const m = JSON.parse(w.localStorage.getItem('websh_panes'));
+      ok(m.tabs.length === count + 1 && Object.values(m.panes).some(p => p.host === 'c.test'),
+         'the first window can still save a new tab');
+      ok(!/another window/i.test($(w, 'toastHost').textContent), 'no spurious conflict warning');
+    } finally { if (second) cleanup(second); cleanup(first); }
+  });
+}
+
+for (const storageFirst of [true, false]) {
+  test('browser state: a sibling signing out does not report a layout conflict ' +
+       (storageFirst ? 'before broadcast' : 'after broadcast'), async () => {
+    const first = await mkEnv(statePlan());
+    const w = first.win;
+    let second;
+    try {
+      await _seedVaultCard(w);
+      w.document.querySelector('.sv').click();
+      if (!await until(() => paneList(w).some(p => p.sid))) throw Error('vault pane not connected');
+      await tNewTab(w, 'a.test');
+      second = stateWindow({plan: statePlan(), ...snapshotStorage(w), indexedDB: w.indexedDB});
+      const other = second.win;
+      await other.bootReady;
+      if (!await until(() => paneList(other).filter(p => p.sid).length === 2))
+        throw Error('second window did not restore both tabs');
+      let channel;
+      other.BroadcastChannel = class {
+        constructor(name) { this.name = name; channel = this; }
+        close() {}
+      };
+      other._initVaultBroadcast();
+      w.openSignOutModal();
+      $(w, 'signOutInput').value = 'DELETE';
+      $(w, 'signOutInput').dispatchEvent(new w.Event('input', {bubbles: true}));
+      await w.confirmSignOut();
+      const broadcast = () => channel.onmessage({data: {type: 'signed_out'}});
+      if (!storageFirst) broadcast();
+      for (const key of ['websh_connections', 'websh_panes'])
+        deliverStorage(other, key, w.localStorage.getItem(key));
+      if (storageFirst) broadcast();
+      ok(!paneList(other).some(p => p.conn_id && p.sid), 'the sibling closes its vault session');
+      ok(!/another window/i.test($(other, 'toastHost').textContent), 'sign-out is not a layout conflict');
+      await tNewTab(other, 'b.test');
+      const m = JSON.parse(other.localStorage.getItem('websh_panes'));
+      ok(Object.values(m.panes).map(p => p.host).sort().join() === 'a.test,b.test',
+         'the signed-out sibling can still save manual tabs');
+    } finally { if (second) cleanup(second); cleanup(first); }
+  });
+}
+
+test('browser state: signing out removes the active vault tab and keeps a manual split', async () => {
+  const env = await mkEnv(statePlan());
+  const {win} = env;
+  let snap;
+  try {
+    await _seedVaultCard(win);
+    win.document.querySelector('.sv').click();
+    if (!await until(() => paneList(win).some(p => p.sid))) throw Error('vault pane not connected');
+    const saved = paneList(win)[0];
+    const a = await tNewTab(win, 'a.test');
+    await tSplit(win, a, 'h', 'b.test');
+    clickTab(win, tabElOfPane(win, saved));
+    ok(tabId(activeTab(win)) === tabOfPane(saved), 'vault tab in front before sign-out');
+    win.openSignOutModal();
+    $(win, 'signOutInput').value = 'DELETE';
+    $(win, 'signOutInput').dispatchEvent(new win.Event('input', {bubbles: true}));
+    await win.confirmSignOut();
+    const m = JSON.parse(win.localStorage.getItem('websh_panes'));
+    ok(m.tabs.length === 1 && m.active === 0 && m.tabs[0].layout.type === 'split',
+       'saved layout has one active split, with no dangling tab');
+    // Later layout writes from the still-visible disconnected pane
+    // must not put its now-unusable credential back in the workspace.
+    win.saveSessions();
+    snap = snapshotStorage(win);
+    ok(!snap.local.websh_panes.includes(saved.conn_id || '"vault"'), 'no stale card in later saves');
+  } finally { cleanup(env); }
+  const again = stateWindow({plan: statePlan(), local: snap.local});
+  try {
+    await again.win.bootReady;
+    const w = again.win;
+    await until(() => paneList(w).length === 2 && paneList(w).every(p => !p.connecting));
+    const active = panesOfTab(w, tabId(activeTab(w)));
+    ok(tabEls(w).length === 1 && active.map(p => p.host).sort().join() === 'a.test,b.test',
+       'reload opens the remaining manual panes together in the active tab');
+  } finally { cleanup(again); }
+});
+
+test('browser state: a just-saved persistent pane restores by card in a new window', async () => {
+  const env = await mkEnv(statePlan());
+  const {win} = env;
+  let saved, slot, local, indexedDB;
+  try {
+    const p = await saveFromForm(env, {persistent: true});
+    saved = stateCards(win)[0];
+    // The test server returns its own canonical slot on first connect.
+    slot = p.slotId;
+    local = snapshotStorage(win).local;
+    indexedDB = win.indexedDB;
+    const rec = JSON.parse(local.websh_panes).panes[p.id];
+    ok(p.conn_id === saved.conn_id && rec.via === 'vault' && rec.conn_id === saved.conn_id,
+       'the open pane and its manifest use the newly saved card');
+    ok(slot && rec.slot_id === slot && rec.persistent, 'tmux slot and persistence survive saving');
+    ok(!win._getPaneSecret(p.id) && !p.password && !p.key && !p.keyPass,
+       'a saved pane no longer retains manual secrets');
+  } finally { cleanup(env); }
+  const again = stateWindow({plan: statePlan(), local, indexedDB});
+  try {
+    await again.win.bootReady;
+    await until(() => paneList(again.win).some(p => p.sid));
+    const calls = again.log.filter(e => e.action === 'connect');
+    const b = calls.length === 1 && calls[0].body;
+    ok(b && b.conn_id === saved.conn_id && b.vault_key && b.vault_id && !b.password,
+       'fresh window with empty sessionStorage uses the vault credentials');
+    ok(b && b.resume_slot_id === slot, 'fresh window reattaches to the same slot');
+  } finally { cleanup(again); }
+});
+
+for (const auth of [false, true]) {
+  test('browser state: background reconnect ' + (auth ? 'auth failure' : '503') + ' belongs to its pane', async () => {
+    const env = await mkEnv(statePlan());
+    const {win} = env;
+    try {
+      const a = await tConnect(win, 'a.test');
+      await tNewTab(win, 'b.test');
+      press(win, $(win, 'tabNew'));
+      $(win, 'iH').value = 'third.test';
+      $(win, 'iH').focus();
+      // Missing credentials reveal the password input on A. Its
+      // deferred focus must leave the field being edited in C alone.
+      a.password = '';
+      const mode = win.overlayMode;
+      const writes = [];
+      a.term.write = s => writes.push(String(s));
+      const fetch = win.fetch;
+      let attempts = 0;
+      win.fetch = async (url, opts) => {
+        if (!url.includes('action=connect')) return fetch(url, opts);
+        attempts++;
+        return auth ? Response.json({auth_failed: true, alive: false})
+                    : Response.json({error: 'busy on A'}, {status: 503});
+      };
+      win.handleOutputPayload(a, {_status: 404, error: 'session not found'}, a.sid);
+      ok(await until(() => attempts && !a.connecting), 'the background retry completed');
+      await new Promise(resolve => win.requestAnimationFrame(resolve));
+      ok(win.document.activeElement === $(win, 'iH'), 'the active form keeps keyboard focus');
+      ok(!hidden($(win, 'ov')) && !$(win, 'err').classList.contains('on') &&
+         $(win, 'iH').value === 'third.test' && win.overlayMode === mode,
+         'third tab form keeps its target, contents and clean error line');
+      win.cancelConnect();
+      clickTab(win, tabElOfPane(win, a));
+      const bar = a.el.querySelector('[data-reconnect]');
+      ok(bar && !hidden(bar), 'failed pane has its own Reconnect control');
+      ok((auth ? /authentication failed/i : /busy on A/i).test(writes.join('') + bar.textContent),
+         'failed pane contains the reason for the failed retry');
+    } finally { cleanup(env); }
+  });
+}
+
+for (const delivered of [true, false]) {
+  test('browser state: stale workspace cannot lose a new tab ' +
+       (delivered ? 'after storage event' : 'before storage event'), async () => {
+    const first = await mkEnv(statePlan());
+    let second;
+    try {
+      const w1 = first.win;
+      await tConnect(w1, 'a.test');
+      await tNewTab(w1, 'b.test');
+      const old = snapshotStorage(w1).local;
+      second = stateWindow({plan: statePlan(), ...snapshotStorage(w1)});
+      const w2 = second.win;
+      await w2.bootReady;
+      if (!await until(() => paneList(w2).filter(p => p.sid).length === 2))
+        throw Error('second window did not restore both tabs');
+      await tNewTab(w1, 'c.test');
+      const next = w1.localStorage.getItem('websh_panes');
+      // localStorage updates synchronously. Its notification is queued,
+      // so an already-running editor can commit before the event.
+      w2.localStorage.setItem('websh_panes', next);
+      if (delivered) w2.dispatchEvent(new w2.StorageEvent('storage', {
+        key: 'websh_panes', oldValue: old.websh_panes, newValue: next, storageArea: w2.localStorage
+      }));
+      const b = paneList(w2).find(p => p.host === 'b.test');
+      w2.setTabName(tabOfPane(b), 'Renamed B');
+      w2.saveSessions();
+      const m = JSON.parse(w2.localStorage.getItem('websh_panes'));
+      ok(m.tabs.length === 3 && Object.values(m.panes).some(p => p.host === 'c.test'),
+         'the newer workspace keeps tab C even after repeated saves from the stale window');
+      ok(m.tabs.some(t => t.name === 'Renamed B') ||
+         /layout|workspace|another (tab|window)|reload/i.test($(w2, 'toastHost').textContent),
+         'the rename was merged or the stale editor was warned');
+    } finally { if (second) cleanup(second); cleanup(first); }
+  });
+}
+
+test('browser state: different terminal sizes in another window do not block adding a tab', async () => {
+  const env = await mkEnv(statePlan());
+  const {win} = env;
+  try {
+    await tConnect(win, 'a.test');
+    await tNewTab(win, 'b.test');
+    const before = JSON.parse(win.localStorage.getItem('websh_panes'));
+    for (const pane of Object.values(before.panes)) pane.rows += 3;
+    win.localStorage.setItem('websh_panes', JSON.stringify(before));
+    await tNewTab(win, 'c.test');
+    const m = JSON.parse(win.localStorage.getItem('websh_panes'));
+    ok(m.tabs.length === 3 && Object.values(m.panes).some(p => p.host === 'c.test'),
+       'the first window can save C after a size-only update');
+    ok(!/another window/i.test($(win, 'toastHost').textContent), 'no spurious conflict warning');
+  } finally { cleanup(env); }
+});
+
+test('browser state: reloading a stale workspace never sends another host’s password', async () => {
+  const first = await mkEnv(statePlan());
+  let second, refreshed;
+  try {
+    await tConnect(first.win, 'a.test');
+    await tNewTab(first.win, 'b.test');
+    second = stateWindow({plan: statePlan(), ...snapshotStorage(first.win)});
+    const w2 = second.win;
+    await w2.bootReady;
+    if (!await until(() => paneList(w2).filter(p => p.sid).length === 2))
+      throw Error('second window did not restore both tabs');
+    const before = w2.localStorage.getItem('websh_panes');
+    await tNewTab(first.win, 'c.test');
+    const latest = first.win.localStorage.getItem('websh_panes');
+    w2.localStorage.setItem('websh_panes', latest);
+    w2.dispatchEvent(new w2.StorageEvent('storage', {
+      key: 'websh_panes', oldValue: before, newValue: latest, storageArea: w2.localStorage
+    }));
+    // Both windows independently allocate the next pane. A failed
+    // layout write must not attach D's session secret to C on reload.
+    if (!await tNewTab(w2, 'd.test')) throw Error('D did not connect in the second window');
+    const snap = snapshotStorage(w2);
+    ok(Object.values(JSON.parse(snap.local.websh_panes).panes).some(p => p.host === 'c.test'),
+       'the first window’s host remains in the shared layout');
+    refreshed = stateWindow({plan: statePlan(), ...snap});
+    await refreshed.win.bootReady;
+    const calls = () => refreshed.log.filter(e => e.action === 'connect').map(e => e.body);
+    ok(await until(() => calls().some(b => b.host === 'd.test' && b.password === 'pw-d.test')),
+       'F5 restores this window’s D with its own login');
+    ok(!calls().some(b => b.host === 'c.test'), 'another window’s C is absent from this tab');
+    ok(calls().every(b => !b.password || b.password === 'pw-' + b.host),
+       'a matching pane number cannot authorize another host to receive D’s password');
+    ok(['a.test', 'b.test'].every(h => calls().some(b => b.host === h && b.password === 'pw-' + h)),
+       'the unchanged panes retain their own passwords');
+  } finally { if (refreshed) cleanup(refreshed); if (second) cleanup(second); cleanup(first); }
+});
 
 test('saved-card connect: click → saved-variant body to /api/connect', async () => {
   let connectBody = null;
@@ -5008,8 +5558,8 @@ test('vault BroadcastChannel name is path-scoped under isolate_storage', async (
   // Two tabs under isolate_storage at different URL paths must not
   // share a vault BroadcastChannel — a sign-out on one path would
   // otherwise tear down vault panes belonging to the other path's
-  // tenant. Module-init opens with empty storagePrefix; loadServerConfig
-  // re-inits once isolate_storage is known.
+  // tenant. Even a temporary unscoped channel could receive a sign-out
+  // before the path is known.
   const plan = [{action: 'config', response: {restrict_hosts: false, connections: [],
                                                 vault_enabled: true,
                                                 isolate_storage: true}}];
@@ -5028,15 +5578,10 @@ test('vault BroadcastChannel name is path-scoped under isolate_storage', async (
   win.BroadcastChannel = ChannelMock;
   win.localStorage.clear();
   win.eval(js + EXPOSE);
-  await sleep(40);
-  // First open at module init (storagePrefix=''), then re-open after
-  // loadServerConfig resolves the path. Name shape is prefix+'websh_vault'
-  // (matches storageKey() convention).
-  ok(names[0] === 'websh_vault',
-     'module-init opens with empty prefix; got ' + JSON.stringify(names[0]));
-  ok(names[names.length - 1] === '/team-a/websh_vault',
-     'final open is path-scoped to /team-a/; got ' +
-     JSON.stringify(names[names.length - 1]));
+  ok(!names.length, 'no broadcast channel before config resolves');
+  await win.bootReady;
+  ok(names.length === 1 && names[0] === '/team-a/websh_vault',
+     'only the channel of this deployment was opened, got ' + JSON.stringify(names));
   await closeDom(dom);
 });
 
@@ -9928,6 +10473,42 @@ test('tabs: a Prompt password is bound to the displayed destination across F5', 
   cleanup(changed);
 });
 
+test('tabs: migration of a bound login from a shared layout requires the full target', async () => {
+  // The earlier v3 format kept one layout in localStorage. Its per-login
+  // secrets used a complete target tuple, independent of the DOM pane id.
+  const login = 'A'.repeat(26);
+  const rec = {via: 'manual', host: 'a.host', port: 2202, user: 'alice', auth: 'pw', login_id: login};
+  const layout = {version: 3, active: 0, tabs: [{layout: {type: 'leaf', pane: 'p1'}}], panes: {p1: rec}};
+  const target = ['', login, rec.host, rec.port, rec.user, '', rec.auth];
+  const alternatives = ['/other/', 'B'.repeat(26), 'b.host', 22, 'bob', 'work', 'key'];
+  for (const [index, replacement] of [[-1, null], ...alternatives.entries()]) {
+    const tuple = target.slice();
+    if (index >= 0) tuple[index] = replacement;
+    const secret = {target: JSON.stringify(tuple), password: 'legacy-secret'};
+    const pre = {local: {websh_panes: JSON.stringify(layout)},
+                 session: {websh_panes_session: JSON.stringify({p3: secret})}};
+    const env = await mkTabEnv(TAB_PLAN(), pre);
+    try {
+      const calls = env.log.filter(x => x.action === 'connect').map(x => x.body);
+      if (index === -1) {
+        ok(calls.length === 1 && calls[0].host === rec.host && calls[0].port === rec.port &&
+           calls[0].username === rec.user && calls[0].password === secret.password,
+           'the original login reconnects after upgrade');
+        const snap = snapshotStorage(env.win);
+        ok(!JSON.stringify(snap.local).includes(secret.password), 'no password written to shared storage');
+        const again = await mkTabEnv(TAB_PLAN(), snap);
+        try {
+          const second = again.log.filter(x => x.action === 'connect');
+          ok(second.length === 1 && second[0].body.password === secret.password, 'second F5 retains the login');
+        } finally { cleanup(again); }
+      } else {
+        const pane = paneList(env.win)[0];
+        ok(!calls.length && pane && !pane.password, 'changed binding field ' + index + ' requires re-entry');
+      }
+    } finally { cleanup(env); }
+  }
+});
+
 test('tabs: a v3 layout keeps both tabs without replaying unbound keys or passwords', async () => {
   const pre = {local: {websh_panes: JSON.stringify({
     version: 3, active: 1, tabs: ['p1', 'p2'].map(id => ({layout: {type: 'leaf', pane: id}, active: id})),
@@ -14087,9 +14668,10 @@ test('reconnect in the bar: a split pane\'s Reconnect sits in its own pane bar, 
   ok(a.term.cols + 'x' + a.term.rows === sizeA && a.term._resizes.length === nA && resizesFor(env, 'sid-a.host', mark).length === 0,
      'the terminal keeps its size, no /api/resize; ' + sizeA + ' -> ' + a.term.cols + 'x' + a.term.rows);
   // With a message and the password input: also in the bar.
+  win.activatePane(a.id);
   rcDrop(win, a, 'auth_failed', true);
-  await sleep(30);
   const pw = rcPw(win, a);
+  await until(() => win.document.activeElement === pw);
   ok(rcShown(env, pw) && pw.closest('.pane-bar') === bar, 'the password input is in the bar too; in: ' + (pw ? (pw.closest('.pane-bar') ? 'bar' : 'elsewhere') : 'missing'));
   const msg = c && c.querySelector('span');
   ok(rcShown(env, msg) && msg.closest('.pane-bar') === bar && /Authentication failed — type password/.test(msg.textContent),

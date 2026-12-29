@@ -79,6 +79,15 @@ the blobs are useless without each user's browser-side key.
 A different browser, profile, or device sees an empty saved-list — the
 key is local. Re-enter on each browser you use.
 
+The first save selects the vault ID and AES key in one IndexedDB
+transaction so concurrent browser tabs share a single pair.
+
+Saving again with the same name, host, port and username updates the
+credentials. A different host, port or username gets a separate card
+even when the two names match. Editing a vault card tracks its ID if
+another window reorders the list. An unreadable list or a missing
+original card stops the edit.
+
 ### Safari / iOS caveat
 
 Safari's Intelligent Tracking Prevention evicts unpartitioned IndexedDB
@@ -105,8 +114,8 @@ IndexedDB:                                     websh.json
   vault_id 128-bit base32                        server-managed, mode 0600
                                                  vaults[vault_id][conn_id]
 localStorage[websh_connections]:                  = {host, port, username,
-  [{name, vault_id, conn_id, host,                   ssh_options?, iv, ct}
-    port, username, auth, persistent}]
+  [{name, conn_id, host, port, user,                 ssh_options?, iv, ct}
+    auth, persistent}]
 sessionStorage[websh_panes_session]:
   manual-mode panes' plaintext (kept
   in process RAM in normal use; see
@@ -158,6 +167,19 @@ A fresh tab with only the shared layout asks for credentials again.
 Browsers can copy session storage when duplicating a tab. Each copy
 then has its own layout and secrets. Older layouts still open, but
 unbound credentials, including those stored inline, require re-entry.
+For layouts with a legacy `login_id`, a one-time migration also checks
+the tab's stored scope, login ID, host, port, user, profile and login
+method. A missing or mismatched binding cannot restore credentials.
+
+Before changing the shared layout, a window compares it with the one
+it restored or last saved. The comparison follows the split tree,
+so local pane numbers, temporary credential IDs, terminal size and
+focus changes do not count as conflicts. Each position still includes
+the destination, profile, login method, vault card and tmux slot.
+If another window changes the layout, this window
+warns you once and keeps its edits in its own tab until the layouts
+agree again. F5 restores those edits. Open a new tab to use the current
+shared template.
 
 ### On the `extractable` flag
 
@@ -247,6 +269,14 @@ effect: each path-scoped deployment writes to its own
 `vaults[vault_id_for_that_scope]` and cannot reach into another's
 entries even though the origin is shared.
 
+The browser waits for a successful `/api/config` response before
+loading settings, showing cards or restoring panes. A missing storage
+scope in a versioned response, HTTP failure or network error keeps
+connections paused. The browser retries twice. Click **Retry** to
+request the configuration immediately. Older servers without a
+protocol version or path isolation use their original shared scope
+when the connection list and host policy are present.
+
 ## What's closed, what's open
 
 **Closed:**
@@ -329,20 +359,25 @@ There is no recovery flow by design. Clearing browser data, switching
 browsers, or losing the device wipes the local key — the server's
 blobs remain but become permanently unreadable.
 
-If your IndexedDB is wiped but the saved-card list survives in
-`localStorage`, those entries display grayed-out with a "no key —
-delete" affordance. Clicking it sends `DELETE /api/save` for each
-entry (the `vault_id` is still in `localStorage`), the server reaps the
-empty vault, and the next save generates a fresh key.
+If IndexedDB loses the key while the card list survives in
+`localStorage`, those entries appear dimmed with a "no key" label.
+A failed read shows "retry". Clicking a card retries the connection
+and leaves the card intact. The separate **Delete** button removes
+the card and requests server cleanup if the browser still has the
+vault ID in IndexedDB.
 
-The settings panel exposes a **"Sign out of this browser"** action
-(typed-`DELETE` confirmation required, since the action is permanent
-and crosses every saved host at once): deletes every blob in the
-current vault from the server, wipes IndexedDB and the saved-card
-list locally, and clears `sessionStorage`. After this, the next
-save creates a new vault from scratch. The copy is intentionally
-"sign out" rather than "clear settings" so the irreversible nature
-of the action matches the user's password-manager mental model.
+In Settings, **Sign out of this browser** requires typing `DELETE`.
+The browser removes the scoped key and ID in one IndexedDB transaction.
+An aborted transaction retains both entries for a retry. The browser
+also clears the saved-card list and this tab’s pane secrets and requests
+server cleanup of each saved entry. Server cleanup is best effort.
+Sign-out can clear a malformed saved list. If the browser denies
+storage access or a local write fails, the dialog stays open for retry.
+
+Disconnected vault panes stay on screen until closed or reloaded.
+Their tabs and split branches are omitted from this tab’s layout and
+the latest shared template. Other panes keep their positions and the
+active tab is retained when possible.
 
 ## Migrating from legacy plaintext
 

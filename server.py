@@ -1845,7 +1845,7 @@ def _load_creds():
     try:
         st = os.stat(path)
         key = (st.st_mtime, st.st_size)
-        if _creds_cache is not None and key == _creds_cache_key:
+        if _creds_unreadable is None and _creds_cache is not None and key == _creds_cache_key:
             return _creds_cache
         with open(path, "r") as f:
             data = json.load(f)

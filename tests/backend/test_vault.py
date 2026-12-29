@@ -260,6 +260,25 @@ class TestVaultWrite(unittest.TestCase):
         self.assertEqual(final["version"], 1)
         self.assertIn(list(final["vaults"].keys())[0], ("0", "1"))
 
+    def test_restoring_identical_backup_reenables_writes(self):
+        payload = {"version": 1, "vaults": {"restored": {}}}
+        server._save_creds_atomic(payload)
+        st = os.stat(self.path)
+        with open(self.path, "rb") as f:
+            backup = f.read()
+        with open(self.path, "wb") as f:
+            f.write(b"{")
+        server._load_creds()
+        self.assertIsNotNone(server._creds_unreadable)
+        with open(self.path, "wb") as f:
+            f.write(backup)
+        os.utime(self.path, ns=(st.st_atime_ns, st.st_mtime_ns))
+        self.assertEqual(server._load_creds(), payload)
+        new = {"version": 1, "vaults": {"next": {}}}
+        server._save_creds_atomic(new)
+        with open(self.path) as f:
+            self.assertEqual(json.load(f), new)
+
     def test_writer_refuses_when_vault_disabled(self):
         # Protects against overwriting a v99 file with v1 payload
         # after _load_creds tripped the runtime flag.
