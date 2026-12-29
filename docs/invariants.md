@@ -72,22 +72,25 @@ retried in a loop, never shown, never opens a sealed channel.
 Guard: backend and frontend `client_lat` / `input_lat` tests
 (`scripts/codemap.py lat`); I1-I4's guards unchanged.
 
-**I6. Mouse modes remain controlled by terminal applications.** A program
+**I6. Reopening a tmux pane keeps pointer motion out of the shell.** A program
 can exit while DEC 1003/1006 remains enabled. Real pointer motion then
 sends `ESC[<35;x;yM`; bash displays fragments such as `35;5;2M`. In a
 persistent pane this stale state lives inside tmux and can survive a
-reconnect. The current interface has no mouse-reset action or automatic
-reset heuristic: tab switches and alternate-screen exits must not
-silently disable a legitimate application's mouse handling.
-The server's `mouse_reset` endpoint remains for already-cached clients.
-It disables only mouse modes in the owned persistent pane, without
+reconnect. On attach or return to a tab, a pane requesting all pointer
+motion can use `mouse_check` if advertised. Only the original shell in
+the foreground on the normal screen, outside tmux modes, permits an
+automatic reset. Unknown state and live applications keep their modes.
+Recheck the active pane, tty, process and modes before writing. Never
+fall back to the unconditional `mouse_reset` kept for cached clients.
+Both routes disable only mouse modes in the owned persistent pane, without
 shell input, history loss, or changes to another pane. Focus and
-bracketed-paste modes remain unchanged. Its exact-session tmux lookup
+bracketed-paste modes remain unchanged. An exact-session tmux lookup
 needs a trailing colon for pane context: `display-message -t '=session'`
 can exit successfully with an empty pane, while `'=session:'` resolves
 the intended pane. `send-keys -R` changes display/history and is too broad.
-Guard for cached-client compatibility: backend `test_mouse_reset.py`
-(private character PTYs and a real private tmux server).
+Guards: backend `test_mouse_reset.py` (both routes on private PTYs),
+e2e `mouse` (real pointer motion after reload and switching tabs with a
+live program and a partially typed shell command).
 
 **I7. Acknowledging a batch means the entire batch reached the PTY.**
 A write can stop midway through a UTF-8 character. Continue from that
@@ -383,6 +386,17 @@ solo state is set before the synchronous fit, so a restored lone pane
 connects at its full height. Guard: frontend `solo: …`; e2e `tabsolo`
 (`stty size` against the terminal after split and close).
 
+**U4b. A delayed PTY resize must preserve the latest pane size.** A
+layout pass while a resize is awaiting a reply used to send the same
+size twice. Suppress duplicate requests for that session while its
+resize is in flight. If a pane goes from 68x40 to 140x41 and back before
+the reply arrives, the PTY still needs the return to 68x40 even though
+that was the last confirmed size. A late reply for an old connection
+must leave the replacement session's confirmed size intact. Guards
+include frontend `test_resize_flight.js` in plain and sealed mode, and
+browser `tabsolo`, which checks the resize count and actual PTY size
+after closing the second pane during continuous output.
+
 **U5. Moving a pane never reconnects it.** Moving a pane to a new
 tab, into another tab, or merging a whole tab beside a pane moves the
 pane ELEMENT only (`movePaneToNewTab`, `movePaneToTab`, `mergeTabInto`
@@ -405,10 +419,18 @@ switch during a drag (resting on another tab) shows that tab without
 saving; a drag that drops nothing shows the tab that was in front at
 the press again, so the saved layout and active tab are untouched.
 The menus ("Move into tab", a pane's "Move to tab") call the same
-`mergeTabInto` / `movePaneToTab`. A tab's name belongs to the tab
-(`t.name`, saved as `name` in its manifest entry): moves into it keep
-it, a tab merged away takes its name with it, a pane taken out gets
-the automatic title. A tab's menu goes when its tab goes (closed by
+`mergeTabInto` / `movePaneToTab`. A single-pane tab's custom title
+follows its pane through a merge and back out, even after a reload.
+The destination keeps its title. Each named pane shows its own name
+in the split and recovers it as a tab title whichever pane is pulled
+out. Previously, removing the source tab discarded its only copy of
+the name. The saved layout keeps each pane's `tabName` and the tab's
+`name`. A split can also record which pane supplied its title
+(`namePane`). Moving that pane out takes its title with it. Closing it
+keeps the existing title on the remaining unnamed sibling. Renaming or
+clearing a group leaves both individual names available after a split.
+A new unnamed pane taken out gets its automatic title.
+A tab's menu goes when its tab goes (closed by
 Alt+W, its shell, another menu): it must not float over the strip
 offering Rename / Close for nothing. Guard: frontend
 `Tabs (step 3)` block, `tab name: …`, `spring: …`, `marker: …`,

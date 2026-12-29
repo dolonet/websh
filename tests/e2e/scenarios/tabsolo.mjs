@@ -36,7 +36,8 @@ export async function run({ b, t }) {
     return [p.el.getBoundingClientRect().height, p.el.querySelector('.pane-term').getBoundingClientRect().height]; })()`);
   const toolsShown = () => b.ev(`(() => { const g = document.getElementById('paneTools'); return !!g && g.offsetWidth > 0; })()`);
   const fitted = id => b.ev(`(() => { const p = ${pane(id)}; const d = p.fitAddon.proposeDimensions();
-    return !!d && d.cols === p.term.cols && d.rows === p.term.rows && p.lastSentCols === p.term.cols && p.lastSentRows === p.term.rows; })()`);
+    return !!d && !p.resizeTimer && d.cols === p.term.cols && d.rows === p.term.rows &&
+      p.lastSentCols === p.term.cols && p.lastSentRows === p.term.rows; })()`);
   const click = async sel => {
     const r = await b.ev(`(() => { const e = document.querySelector(${J(sel)}); if (!e || !e.offsetWidth) return null;
       const q = e.getBoundingClientRect(); return {x: q.x + q.width / 2, y: q.y + q.height / 2}; })()`);
@@ -62,7 +63,7 @@ export async function run({ b, t }) {
   // fallback-font dimensions can otherwise change during the scenario.
   await b.ev(`document.fonts.ready.then(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))))`);
   if (!t.ok(await b.ev(`!!document.getElementById('paneTools')`), 'the top-bar pane actions (#paneTools) exist')) return;
-  await until(() => fitted(A), 5000);
+  if (await until(() => fitted(A), 5000) < 0) throw Error('initial PTY size did not settle');
 
   // One pane: no bar, the terminal has the pane's whole height.
   t.ok(await barH(A) === 0, `the lone pane's bar is not shown (height ${await barH(A)})`);
@@ -81,7 +82,10 @@ export async function run({ b, t }) {
   await b.ev(`(() => { ${b._fill(false)} doConnect(); return 1; })()`);
   const iB = await b._ready(before);
   const B = await b.ev(`Object.keys(panes)[${iB}]`);
-  await until(() => fitted(A), 5000);
+  // The network counter records both panes. Wait for each split geometry
+  // to be confirmed before attributing further resizes to closing B.
+  if (await until(async () => await fitted(A) && await fitted(B), 10000) < 0)
+    throw Error('split PTY sizes did not settle');
   t.ok(await barH(A) > 0 && await barH(B) > 0, 'two panes: both show their bar');
   t.ok(!(await toolsShown()), 'and the top-bar pane actions are hidden');
   const [c2, r2] = await size(A);
@@ -90,7 +94,6 @@ export async function run({ b, t }) {
   t.ok(sz === `${r2}x${c2}`, `its PTY followed: ${sz} (want ${r2}x${c2})`);
 
   // Back to one pane: bar hidden, the rows come back, one resize.
-  await sleep(300);                   // let any resize from the split land first
   const mark = resizes();
   // The bar goes while A is flooding output: the refit must still be
   // one resize, and the flood must arrive whole.

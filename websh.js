@@ -1356,8 +1356,8 @@ function createPane(container) {
     // it. '' means unknown — the file browser then asks the server,
     // which can answer for tmux panes. See the OSC 7 handler below.
     cwd:'',
-    label:'', resizeTimer:null, upload:null, download:null,
-    // Last (cols,rows) we POSTed to the server — used to skip duplicate
+    label:'', tabName:null, resizeTimer:null, upload:null, download:null,
+    // Last (cols,rows) the server acknowledged, used to skip duplicate
     // /api/resize calls when several refit triggers fire in the same
     // tick (settle-loop iterations + ResizeObserver echo; visibility
     // recovery; held-key zoom autorepeat landing on the cap value).
@@ -1378,7 +1378,12 @@ function createPane(container) {
     p.paintWatchable = true;
   }
   if (typeof term.onWriteParsed === 'function') {
-    term.onWriteParsed(() => notePaneParsed(p));
+    term.onWriteParsed(() => {
+      notePaneParsed(p);
+      // Only after xterm has parsed the re-attached tmux screen do we
+      // know whether it has requested buttonless motion reports.
+      if (p.inputGate && !p.mouseCheckedOnAttach) checkTmuxMouse(p);
+    });
   }
   // Schedule a font-load-aware settle-loop refit after registration so
   // the helper can guard its RAFs against pane teardown via panes[id].
@@ -1420,26 +1425,12 @@ function createPane(container) {
   term.onData(d => queueInput(p, d));
   term.onBinary(d => queueInput(p, d));
   term.onResize(size => {
-    if(!p.sid) return;
-    if(p.resizeTimer) clearTimeout(p.resizeTimer);
+    let sid = p.sid;
+    if (!sid) return;
+    clearTimeout(p.resizeTimer);
     p.resizeTimer = setTimeout(() => {
-      p.resizeTimer=null;
-      if(!p.sid) return;
-      // Skip if the dimensions match what the server has already
-      // confirmed receiving — saves a round-trip when several refit
-      // triggers converge on the same size (held-key zoom past the
-      // cap, ResizeObserver echo, etc.). Commit-on-success: the
-      // lastSent fields are only updated after the POST resolves,
-      // so a failed POST naturally retries on the next refit. See
-      // flushPaneResize for the rationale.
-      if(p.lastSentCols === size.cols && p.lastSentRows === size.rows) return;
-      api('resize',{body:{session_id:p.sid,cols:size.cols,rows:size.rows}})
-        .then(r => {
-          if (r && r.error) return;
-          p.lastSentCols = size.cols;
-          p.lastSentRows = size.rows;
-        })
-        .catch(() => { /* leave lastSent alone so the next refit retries */ });
+      p.resizeTimer = null;
+      if (p.sid === sid) flushPaneResize(p, size);
     }, 150);
   });
   term.onSelectionChange(() => {
@@ -1754,11 +1745,10 @@ function createTab() {
     `<button class="tab-close" title="Close tab" aria-label="Close tab">${ic('close')}</button>`;
   $('tabs').appendChild(el);
 
-  // `name`: what the user called the tab (null: the label of its active
-  // pane, the automatic title). It belongs to the tab, not to a pane:
-  // panes coming, going or switching never change it.
+  // A name given to a lone pane follows it through a merge. A name
+  // given to a split as a whole stays with the group (no namePane).
   let t = {id: id, root: root, el: el, lastActive: null, activity: false, _key: null,
-           name: null};
+           name: null, namePane: null};
   tabs.push(t);
   wireTab(t);
   document.body.classList.add('has-tabs');
@@ -1796,7 +1786,9 @@ function wireTab(t) {
     if (e.button === 1) { e.preventDefault(); return; }   // no autoscroll
     if (e.button !== 0) return;
     e.preventDefault();
-    if (activeTabId === t.id) { let p = panes[activeId]; if (p) { try { p.term.focus(); } catch (err) {} } }
+    // Focusing the terminal would commit a half-typed name on blur.
+    // Wait until we know whether this press is a click or a drag.
+    if (activeTabId === t.id && !t._edit) { let p = panes[activeId]; if (p) { try { p.term.focus(); } catch (err) {} } }
     startTabDrag(t, e.clientX, e.clientY);
   });
   el.addEventListener('auxclick', e => {
@@ -1894,7 +1886,11 @@ document.addEventListener('mousemove', e => {
   if (tabs.length < 2) return;
   if (!d.moved && Math.abs(e.clientX - d.x0) < DRAG_START_PX
       && Math.abs(e.clientY - d.y0) < DRAG_START_PX) return;
-  if (!d.moved) { d.moved = true; d.t.el.classList.add('dragging'); }
+  if (!d.moved) {
+    d.moved = true;
+    if (d.t._edit) d.t._edit.finish(false, true);
+    d.t.el.classList.add('dragging');
+  }
   let pt = _dragPoint(e);
   d.over = pt.outside ? 'out' : (pt.inPanes ? 'panes' : 'strip');
   let target = d.over === 'panes' ? _tabDropTarget(d, pt, e) : null;
@@ -1937,6 +1933,7 @@ function endTabDrag(e) {
   _springCancel(d);
   if (!d.moved) {
     // A click: now it is safe to bring the tab forward.
+    if (d.t._edit) d.t._edit.finish(true, true);
     if (activeTabId !== d.t.id && tabs.indexOf(d.t) >= 0) showTab(d.t.id);
     return;
   }
@@ -2068,6 +2065,7 @@ function showTab(id, o) {
   // buffer (_resyncScroll, ── Moving panes): xterm measured the viewport
   // while it was display:none, or the pane was re-parented.
   ps.forEach(q => {
+    if (changed) checkTmuxMouse(q);
     q._fitDeferred = false;
     applyTermSettings(q);        // a zoom or font change made while hidden
     // ...and repainted in full, expecting a render (── Paint guard).
@@ -2154,6 +2152,7 @@ function _paneDotState(p) {
 function renderTab(t) {
   if (!t) return;
   let ps = panesInTab(t);
+  syncTabName(t, ps);
   syncTabSolo(t, ps);
   let rank = {on: 0, wait: 1, off: 2};
   let worst = 'on';
@@ -2314,6 +2313,35 @@ function _cleanTabName(v) {
   if (cs.length > TAB_NAME_MAX) s = cs.slice(0, TAB_NAME_MAX).join('').trim();
   return s || null;
 }
+// Keep the connection label for reconnect and for identifying the host
+// even while a pane bar displays the name of its original tab.
+function renderPaneLabel(p) {
+  let el = p.el.querySelector('[data-pane-label]');
+  if (!el) return;
+  el.textContent = p.tabName || p.label;
+  el.title = p.label;
+}
+// Both sides of a move render with their final layout. If the pane
+// that named a tab left, pick a remaining name, or go back to automatic.
+// The pane object identifies the owner even with duplicate names or a
+// drop on the left that changes the layout order.
+function syncTabName(t, ps) {
+  if (t.namePane && !ps.includes(t.namePane)) {
+    t.namePane = ps.find(p => p.tabName) || null;
+    t.name = t.namePane && t.namePane.tabName;
+  }
+  if (ps.length === 1) {
+    let p = ps[0];
+    // An unnamed survivor can inherit a group title. A pane that
+    // already had a name gets its own title back.
+    t.name = p.tabName || t.name;
+    t.namePane = t.name ? p : null;
+    if (p.tabName !== t.name) {
+      p.tabName = t.name;
+      renderPaneLabel(p);
+    }
+  }
+}
 // What a tab is called on screen.
 function tabTitle(t) {
   if (!t) return '';
@@ -2329,6 +2357,14 @@ function setTabName(id, v) {
   let n = _cleanTabName(v);
   if (n === (t.name || null)) return;
   t.name = n;
+  // Renaming a split (including clearing its title) changes only the
+  // group. Each pane must recover its own name when separated again.
+  if (panesInTab(t).length > 1) t.namePane = null;
+  if (t.namePane) {
+    t.namePane.tabName = n;
+    renderPaneLabel(t.namePane);
+    if (!n) t.namePane = null;
+  }
   renderTab(t);
   saveSessions();
 }
@@ -2354,7 +2390,7 @@ function startTabRename(id) {
   lab.parentNode.insertBefore(inp, lab.nextSibling);
   t._edit = inp;
   let done = false;
-  let finish = (save, refocus) => {
+  let finish = inp.finish = (save, refocus) => {
     if (done) return;
     done = true;
     if (t._edit === inp) t._edit = null;
@@ -2833,8 +2869,8 @@ function _tabAnchor(t) {
 // The pane joins tab `tabId`, split to the right of that tab's active
 // pane - or, given `anchorId` (a pane of that tab) and `side`, on that
 // side of that pane (a pane dragged onto a pane edge); that tab is shown
-// with the moved pane active. A tab emptied by the move goes. The tab's
-// name stays; the emptied tab's goes with it.
+// with the moved pane active. A tab emptied by the move goes. The pane
+// keeps its own name while the destination keeps its title.
 function movePaneToTab(id, tabId, anchorId, side) {
   let p = panes[id];
   let to = tabById(tabId);
@@ -3311,6 +3347,7 @@ function closePane(id) {
 function _destroyPane(id, terminate) {
   let p = panes[id];
   if (!p) return;
+  if (p.mouseCheck) p.mouseCheck.abort();
   if (_menus[0] && _menus[0]._pane === id) closeMenus(false);   // its "Move to tab" menu
   // Drop any sessionStorage secrets first — the pane is going away,
   // and so should its plaintext SSH credentials. Vault panes have no
@@ -3355,6 +3392,9 @@ function _destroyPane(id, terminate) {
 
   let wrap = p.el.parentNode;
   let tab = tabOfPane(p);
+  // A move takes the title along. Closing its owner leaves the title
+  // with the tab, unless the surviving pane has a name of its own.
+  if (tab && tab.namePane === p) tab.namePane = null;
   delete panes[id];
 
   // No panes left → back to the initial-login flow. No pane is
@@ -3611,6 +3651,8 @@ function reconnectPane(id) {
 //      tab in strip order; `active` is the index of the tab in front,
 //      a tab's `active` the id of its last active pane, its optional
 //      `name` what the user called it (absent: the automatic title).
+//      A split can also record which pane supplied its name (`namePane`).
+//      Each named pane keeps its own `tabName` in the layout.
 //      Version 2 (and 1) load as one tab holding that layout.
 const PANES_KEY = 'websh_panes';
 const PANES_VERSION = 3;
@@ -3755,7 +3797,10 @@ function serializeLayout(rootEl) {
 function serializeNode(el) {
   let flex = el.style.flex || '';
   if (el.classList.contains('pane')) {
-    return {type: 'leaf', pane: el.getAttribute('data-pane'), flex: flex};
+    let leaf = {type: 'leaf', pane: el.getAttribute('data-pane'), flex: flex};
+    let p = panes[leaf.pane];
+    if (p && p.tabName) leaf.tabName = p.tabName;
+    return leaf;
   }
   let dir = el.classList.contains('split-h') ? 'h' : 'v';
   let kids = [];
@@ -3781,6 +3826,7 @@ function saveSessions() {
     if (t.id === activeTabId) activeIdx = tabList.length;
     let rec = {layout: layout, active: t.lastActive || null};
     if (t.name) rec.name = t.name;
+    if (t.namePane && layout.type === 'split') rec.namePane = t.namePane.id;
     tabList.push(rec);
   });
   let manifest = {
@@ -4272,6 +4318,7 @@ function closeStream(p) {
 //   o.badge      — refresh the pane badge now
 function endSession(p, o) {
   o = o || {};
+  if (p.mouseCheck) p.mouseCheck.abort();
   let sid = p.sid;
   closeStream(p);
   abortPoll(p);
@@ -4287,6 +4334,10 @@ function endSession(p, o) {
   invalidateFbPrefetch(p);
   p.fbPrefetchWarmed = null;
   p.sid = null;
+  clearTimeout(p.resizeTimer);
+  p.resizeTimer = p.resizeInFlight = null;
+  p.resizeUnconfirmed = false;
+  p.lastSentCols = p.lastSentRows = 0;
   // The tracked cwd belongs to the shell that just went away; a
   // reconnect starts somewhere else and must re-learn it.
   p.cwd = '';
@@ -4361,6 +4412,7 @@ document.addEventListener('visibilitychange', () => {
   }
   let hiddenFor = _lastHiddenAt ? (Date.now() - _lastHiddenAt) : 0;
   _lastHiddenAt = 0;
+  panesInTab(activeTab()).forEach(checkTmuxMouse);
   repaintVisiblePanes();     // any absence (── Paint guard)
   if (hiddenFor < VISIBILITY_PROBE_THRESHOLD_MS) return;
   kickPanesAfterAbsence();
@@ -5281,8 +5333,56 @@ const INPUT_HOLD_MS = 20000;
 // longer than INPUT_GATE_MAX_MS.
 const INPUT_GATE_MAX_MS = 6000;
 
+// A program can die with DEC 1003 on. tmux then asks xterm for every
+// pointer movement even at a shell prompt. Its normal mouse-on setting
+// asks for drags, so healthy shells need no extra request. Only the
+// remote side can tell a stale mode from a live application (I6).
+async function checkTmuxMouse(p) {
+  // A return from sleep may race an old response about an application
+  // that exited while the page was frozen. Always take a fresh snapshot.
+  if (p.mouseCheck) p.mouseCheck.abort();
+  if (!_liveTmux(p) || !serverConfig || !serverConfig.mouse_check ||
+      !p.term.modes || p.term.modes.mouseTrackingMode !== 'any') return;
+  if (p.inputGate) p.mouseCheckedOnAttach = true;
+  let sid = p.sid, root = p.term.element;
+  let ctl = p.mouseCheck = new AbortController();
+  // The first movement back into a tab can beat the reply. Hold just
+  // these DOM events before xterm encodes them. Keys, pasted text, clicks
+  // and drags go through as usual. A live application gets the moves
+  // back. Never replay a stale hover after an error, sleep or timeout.
+  let moves = [];
+  function hold(e) {
+    if (e.buttons || e.shiftKey || p.sid !== sid || ctl.signal.aborted) return;
+    e.stopPropagation();
+    if (moves.length >= 128) moves.shift();
+    moves.push(e);
+  }
+  root.addEventListener('mousemove', hold, true);
+  let started = Date.now(), limit = 2000;
+  let timeout = setTimeout(() => ctl.abort(), limit);
+  let reply;
+  try {
+    reply = await api('mouse_check', {body: {session_id: sid}, signal: ctl.signal});
+  } catch (e) {
+    // Best effort, never fall back to an unconditional mouse_reset.
+  } finally {
+    clearTimeout(timeout);
+    root.removeEventListener('mousemove', hold, true);
+    if (p.mouseCheck === ctl) p.mouseCheck = null;
+  }
+  // A frozen page can process a queued reply before its overdue timer.
+  if (ctl.signal.aborted || Date.now() - started >= limit ||
+      panes[p.id] !== p || p.sid !== sid || document.hidden || paneHidden(p) ||
+      !reply || !reply.ok || reply.reset !== false ||
+      p.term.modes.mouseTrackingMode !== 'any') return;
+  for (let e of moves) {
+    if (root.contains(e.target)) e.target.dispatchEvent(new MouseEvent(e.type, e));
+  }
+}
+
 function armInputGate(p) {
   closeInputGate(p);
+  p.mouseCheckedOnAttach = false;
   p.inputGate = true;
   p.inputGateMax = setTimeout(() => openInputGate(p), INPUT_GATE_MAX_MS);
 }
@@ -5742,18 +5842,11 @@ function beginSessionIO(p, o) {
   }
   p.polling = true;
   p.pollRetries = 0;
-  // Force a resize so resumed tmux sessions redraw at the real size.
-  // flushPaneResize uses p.term.cols/rows post-fit and updates
-  // p.lastSent* so subsequent refit triggers can dedup.
-  // A pane in a hidden tab (restored on reload) has no box: the PTY was
-  // created at the size the connect asked for, which is what the server
-  // now has; showTab() fits it and resizes only if that differs.
+  // A reconnect starts at the size requested in /connect. Only a
+  // different post-fit size needs a resize. A hidden tab has no box
+  // until showTab(), which runs the same check after its fit.
   if (paneHidden(p)) {
     p._fitDeferred = true;
-    if (p._connectCols && p._connectRows) {
-      p.lastSentCols = p._connectCols;
-      p.lastSentRows = p._connectRows;
-    }
   } else {
     p.fitAddon.fit();
     flushPaneResize(p);
@@ -5797,8 +5890,7 @@ async function connectPane(p, opts) {
 
   hideReconnectBar(p);
   p.connecting = true;
-  let labelEl = p.el.querySelector('[data-pane-label]');
-  if (labelEl) labelEl.textContent = p.label;
+  renderPaneLabel(p);
   p.term.reset();
   // Only the active pane owns the document title — a background pane
   // (auto-reconnect while the user works elsewhere) must not clobber it.
@@ -5875,8 +5967,6 @@ async function connectPane(p, opts) {
   if (p.conn_id && vaultEpoch !== _vaultSignOutEpoch) return;
   let body = buildConnectBody(rec, p.term.cols, p.term.rows);
   if (opts.resume && p.slotId) body.resume_slot_id = p.slotId;
-  // The size this PTY starts at (beginSessionIO, for a hidden pane).
-  p._connectCols = body.cols; p._connectRows = body.rows;
 
   api('connect', {body: body})
     .then(r => {
@@ -5927,6 +6017,12 @@ async function connectPane(p, opts) {
         return;
       }
       p.sid = r.session_id;
+      // Keep the first visible sync for a freshly restored pane. A
+      // returning pane or a hidden tab already has the requested size.
+      if (p.connectedAt || paneHidden(p)) {
+        p.lastSentCols = body.cols;
+        p.lastSentRows = body.rows;
+      }
       // Remember credentials re-entered in the inline Reconnect bar
       // only once the server accepted the connection.
       if (opts.password || opts.key) _setPaneSecret(p);
@@ -6244,8 +6340,7 @@ function finalizeSuccess(opts, result, run) {
 
   hideReconnectBar(p);
   hideTmuxBar(p);
-  let labelEl = p.el.querySelector('[data-pane-label]');
-  if (labelEl) labelEl.textContent = p.label;
+  renderPaneLabel(p);
   p.term.reset();
   // Only the active pane owns the document title — a background pane
   // (auto-reconnect while the user works elsewhere) must not clobber it.
@@ -10141,18 +10236,36 @@ function zoomOut(){ settings.fontSize=Math.max(settings.fontSize-2,8); fontSize=
 // desynced client and server until the user happened to resize to a
 // DIFFERENT value — exactly the right-edge-overflow class of bug
 // commit 7738ed1 was meant to eliminate.
-function flushPaneResize(p) {
+function flushPaneResize(p, size) {
   if (!p || !p.sid) return;
-  let cols = p.term.cols, rows = p.term.rows;
-  if (p.lastSentCols === cols && p.lastSentRows === rows) return;
   if (p.resizeTimer) { clearTimeout(p.resizeTimer); p.resizeTimer = null; }
-  api('resize', {body: {session_id: p.sid, cols: cols, rows: rows}})
-    .then(r => {
-      if (r && r.error) return;
+  let sid = p.sid, {cols, rows} = size || p.term;
+  // The debounce and the settle loop can both run before a slow ACK.
+  // Serialize them, retaining just the newest requested size. Check the
+  // pending request FIRST: in A -> B -> A the last A must follow B even
+  // while A is still the last confirmed geometry.
+  let pending = p.resizeInFlight;
+  if (pending && pending.sid === sid) {
+    pending.next = pending.cols === cols && pending.rows === rows ? null : {cols, rows};
+    return;
+  }
+  if (!p.resizeUnconfirmed && p.lastSentCols === cols && p.lastSentRows === rows) return;
+  let request = p.resizeInFlight = {sid, cols, rows};
+  let finish = ok => {
+    if (p.sid !== sid || p.resizeInFlight !== request) return;
+    p.resizeInFlight = null;
+    // A lost ACK can still mean the PTY changed. A reversal may be
+    // queued here or waiting for the debounce, so check both on retry.
+    p.resizeUnconfirmed = !ok;
+    if (ok) {
       p.lastSentCols = cols;
       p.lastSentRows = rows;
-    })
-    .catch(() => { /* leave lastSent alone so the next refit retries */ });
+    }
+    // A newer debounce supersedes this queued size.
+    if (request.next && !p.resizeTimer) flushPaneResize(p, request.next);
+  };
+  api('resize', {body: {session_id: sid, cols, rows}})
+    .then(r => finish(r && !r.error && r.ok !== false), () => finish(false));
 }
 
 // applySettings(opts):
@@ -10927,6 +11040,7 @@ function tryRestoreSessions() {
     if (!node) return null;
     if (node.type === 'leaf') {
       let p = createPane(parent);
+      p.tabName = _cleanTabName(node.tabName);
       if (node.flex) p.el.style.flex = node.flex;
       restored[node.pane] = p;
       return p.el;
@@ -10958,6 +11072,7 @@ function tryRestoreSessions() {
     let before = Object.keys(restored).length;
     build(t.root, tm.layout);
     if (Object.keys(restored).length === before) { removeTab(t); return; }
+    if (t.name && tm.namePane) t.namePane = restored[tm.namePane] || null;
     renderTab(t);    // solo or not BEFORE the fit below: a lone pane has no bar
     panesInTab(t).forEach(q => { try { q.fitAddon.fit(); } catch (e) {} });
     t.lastActive = (tm.active && restored[tm.active]) ? restored[tm.active].id

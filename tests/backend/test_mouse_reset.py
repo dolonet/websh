@@ -1,4 +1,4 @@
-"""Explicit mouse recovery changes only the caller's terminal output modes."""
+"""Automatic and explicit mouse recovery on private terminal devices."""
 import json
 import os
 import pty
@@ -66,8 +66,8 @@ class TestMouseResetHTTP(LiveServerCase):
         ]))
         self.counter.unlink(missing_ok=True)
 
-    def request(self, body=None, headers=None):
-        return self._request_json('/api/mouse_reset',
+    def request(self, body=None, headers=None, *, action='mouse_reset'):
+        return self._request_json('/api/' + action,
             data=json.dumps(body if body is not None else {'session_id': self.session.id}).encode(),
             headers={'Content-Type': 'application/json', **(headers or {})})
 
@@ -79,6 +79,80 @@ class TestMouseResetHTTP(LiveServerCase):
 
     def assert_no_output(self):
         self.assertEqual(self.output(), b'')
+
+    def _foreground(self, reply='4321 4321 bash'):
+        # Run the actual remote command against a private process table.
+        # Avoid changing PATH for the HTTP server and other tests.
+        ps = self.root / 'ps'
+        ps.write_text('#!/bin/sh\necho ' + shlex.quote(reply) + '\n')
+        ps.chmod(0o700)
+        self.session._mux_argv = lambda command: [
+            '/bin/sh', '-c', 'PATH=' + shlex.quote(str(self.root)) + ':$PATH; ' + command]
+
+    def _pane(self, flags='1 0 0 0', command='bash', pid='4321', pane='%42', tty=None):
+        return f'{pane} {tty or self.tty} {pid} {command} {flags}\n'
+
+    def test_mouse_check_advertised_repairs_stale_shell_only(self):
+        config, status = self._request_json('/api/config')
+        self.assertEqual(status, 200)
+        self.assertIs(config.get('mouse_check'), True)
+        self._foreground()
+        self.responses(self._pane(), self._pane())
+        body, status = self.request(action='mouse_check')
+        self.assertEqual((status, body), (200, {'ok': True, 'reset': True}))
+        automatic = self.output()
+        self.assertIn(b'1003', automatic)
+        self.assertFalse(select.select([self.slave], [], [], 0)[0])
+        self.responses()
+        self.assertEqual(self.request(), ({'ok': True}, 200))
+        self.assertEqual(self.output(), automatic, 'same mouse-only terminal output as explicit reset')
+
+    def test_mouse_check_leaves_live_apps_unknown_and_special_modes_alone(self):
+        self._foreground()
+        # Even a client asking for a forced reset must get a guarded check.
+        data = {'session_id': self.session.id, 'stale_only': False}
+        for lookup in [self._pane(command='vim'), self._pane(command='python3'),
+                       self._pane(command=''), self._pane(pid=''), self._pane(flags='0 0 0 0'),
+                       self._pane(flags='1 1 0 0'), self._pane(flags='1 0 1 0'),
+                       self._pane(flags='1 0 0 1'), self._pane(flags='1  0 0'), '']:
+            with self.subTest(lookup=lookup):
+                self.responses(lookup, lookup)
+                body, status = self.request(data, action='mouse_check')
+                self.assertEqual((status, body), (200, {'ok': True, 'reset': False}))
+                self.assert_no_output()
+
+    def test_mouse_check_requires_the_original_shell_in_foreground(self):
+        # tmux can report the login shell as a fallback for an unknown
+        # active command. The process-group check must independently agree.
+        for reply in ['4321 8888 bash', '8888 8888 bash', '4321 4321 python3', '']:
+            with self.subTest(reply=reply):
+                self._foreground(reply)
+                self.responses(self._pane(), self._pane())
+                body, status = self.request(action='mouse_check')
+                self.assertEqual((status, body), (200, {'ok': True, 'reset': False}))
+                self.assert_no_output()
+
+    def test_mouse_check_revalidates_current_pane_and_modes_after_open(self):
+        self._foreground()
+        for changed in [self._pane(pane='%43'), self._pane(tty='/dev/pts/999999999'),
+                        self._pane(pid='8888'), self._pane(command='vim'),
+                        self._pane(flags='1 1 0 0'), self._pane(flags='1 0 1 0')]:
+            with self.subTest(changed=changed):
+                self.responses(self._pane(), changed)
+                body, status = self.request(action='mouse_check')
+                self.assertEqual(status, 502, body)
+                self.assert_no_output()
+
+    def test_mouse_check_enforces_side_channel_limits_and_ownership(self):
+        with unittest.mock.patch.object(server, 'SIDE_CHANNEL_RATE_MAX', 0):
+            self.assertEqual(self.request(action='mouse_check')[1], 429)
+        with unittest.mock.patch.object(self.session, 'persistent', False):
+            self.assertEqual(self.request(action='mouse_check')[1], 400)
+        self.session.owner = 'alice'
+        with unittest.mock.patch.object(server, 'WEBSH_AUTH_HEADER', 'Remote-User'):
+            self.assertEqual(self.request(headers={'Remote-User': 'bob'}, action='mouse_check')[1], 403)
+        self.assertFalse(self.counter.exists())
+        self.assert_no_output()
 
     def test_owned_persistent_pane_receives_only_mouse_disable_output(self):
         body, status = self.request()

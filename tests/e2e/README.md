@@ -19,6 +19,7 @@ and on the network, and unit tests passed while they were live.
 | `connectform` | real selection drags from Host/Username across both card edges keep the form and values; clipboard editing, browser tab switches, context menus and background output preserve it; deliberate backdrop click, Escape and Cancel still dismiss; initial form remains non-dismissible |
 | `smoke` | the page boots, no script errors |
 | `typing` | keys arrive in the order typed; echo costs one round trip |
+| `mouse` | reloading or switching tabs keeps pointer motion in a live program and out of a half-typed command after the program exits with DEC 1003 still enabled. Requires the isolated SSH fixture |
 | `connections` | eight panes through private HTTP/1.1 nginx echo promptly, including hidden panes and after output recovery; a seventh and eighth connection cannot exhaust browser sockets. Run plain and `E2E_SEALED=1`; `E2E_CONNECTIONS_NO_SSE=1` also checks the browser without EventSource |
 | `offline` | 8 s without network during output: nothing lost or doubled |
 | `drop` | the stream's connection is reset three times |

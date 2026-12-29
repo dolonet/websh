@@ -12978,7 +12978,7 @@ test('tab name: names are saved at once and survive a reload, in the strip order
   cleanup(env2);
 });
 
-test('tab name: a name stays with its tab through moves and merges; a merged-away tab takes its name with it', async () => {
+test('tab name: a split keeps its title and a merged tab recovers its own name when taken out', async () => {
   const env = await mkTabEnv(TAB_PLAN(), null, S4); const win = env.win;
   const [a1, a2] = await splitTabEnv(win, ['a1.host', 'a2.host']);
   if (!needTabs(win) || !needMove(win) || !a1 || !a2) { ok(false, 'setup'); cleanup(env); return; }
@@ -12999,9 +12999,9 @@ test('tab name: a name stays with its tab through moves and merges; a merged-awa
   ok(nameOf(tA) === 'Alpha', 'a tab merged in: the target keeps "Alpha"; got ' + show(nameOf(tA)));
   ok(!tabEls(win).some(t => tabLabel(t) === 'Beta'), 'no tab is called "Beta" any more; titles ' + show(tabEls(win).map(tabLabel)));
   win.movePaneToNewTab(b.id);
-  ok(tabLabel(tabElOfPane(win, b)) === paneLabel(b), 'b taken out again gets an automatic title, not the old "Beta"; got ' +
+  ok(tabLabel(tabElOfPane(win, b)) === 'Beta', 'b taken out again gets "Beta"; got ' +
      show(tabLabel(tabElOfPane(win, b))));
-  ok(rawManifest(win).indexOf('Beta') < 0, 'and "Beta" is not in the saved layout any more');
+  ok(rawManifest(win).includes('Beta'), 'and "Beta" is in the saved layout');
   const want = tabEls(win).map(tabLabel);
   const snap = snapshotStorage(win);
   cleanup(env);
@@ -13010,6 +13010,111 @@ test('tab name: a name stays with its tab through moves and merges; a merged-awa
   await sleep(50);
   ok(show(tabEls(w2).map(tabLabel)) === show(want), 'reloaded: ' + show(tabEls(w2).map(tabLabel)) + ' want ' + show(want));
   cleanup(env2);
+});
+
+test('tab name: dragging two named tabs together and pulling either pane back out keeps both names', async () => {
+  const env = await mkTabEnv(TAB_PLAN(), null, S4); const win = env.win;
+  const a = await tConnect(win, 'a.host');
+  const b = a && await tNewTab(win, 'b.host');
+  if (!a || !b) { ok(false, 'setup'); cleanup(env); return; }
+  await renameTo(env, tabElOfPane(win, b), 'Сборка', 'enter');
+  await renameTo(env, tabElOfPane(win, a), 'Логи', 'enter');
+  await settled(win, a);
+  const titles = () => [a, b].map(p => tabLabel(tabElOfPane(win, p)));
+  const want = ['Логи', 'Сборка'];
+  ok(show(titles()) === show(want), 'setup: both tabs named; got ' + show(titles()));
+  dragTabOnto(win, tabElOfPane(win, b), a, 'left');
+  ok(tabEls(win).length === 1 && tabLabel(activeTab(win)) === want[0], 'merge keeps target title');
+  dragPaneBar(win, b, $(win, 'tabs'));
+  ok(show(titles()) === show(want), 'pulling the incoming pane out: ' + show(titles()));
+  dragTabOnto(win, tabElOfPane(win, a), b, 'right');
+  ok(tabEls(win).length === 1 && tabLabel(activeTab(win)) === want[1], 'second merge keeps target title');
+  dragPaneBar(win, b, $(win, 'tabs'));
+  ok(show(titles()) === show(want), 'pulling the original pane out: ' + show(titles()));
+  cleanup(env);
+});
+
+test('tab name: a pane moved to another tab recovers its name after a reload while split', async () => {
+  const env = await mkTabEnv(TAB_PLAN(), null, S4); const win = env.win;
+  const a = await tConnect(win, 'a.host');
+  const b = a && await tNewTab(win, 'b.host');
+  if (!a || !b) { ok(false, 'setup'); cleanup(env); return; }
+  await renameTo(env, tabElOfPane(win, a), 'Logs', 'enter');
+  await renameTo(env, tabElOfPane(win, b), 'Build', 'enter');
+  win.movePaneToTab(b.id, tabOfPane(a));
+  ok(tabEls(win).length === 1 && tabLabel(activeTab(win)) === 'Logs', 'the target keeps its title');
+  const snap = snapshotStorage(win);
+  cleanup(env);
+  const env2 = await mkTabEnv(TAB_PLAN(), snap, S4); const w2 = env2.win;
+  await until(() => paneList(w2).filter(p => p.sid).length === 2, 2000);
+  const [a2, b2] = ['a.host', 'b.host'].map(host => paneList(w2).find(p => p.host === host));
+  if (!a2 || !b2) { ok(false, 'both panes restored'); cleanup(env2); return; }
+  w2.movePaneToNewTab(b2.id);
+  ok(tabLabel(tabElOfPane(w2, a2)) === 'Logs', 'Logs still in its own tab');
+  const t = tabElOfPane(w2, b2);
+  ok(tabLabel(t) === 'Build' && tipOf(t).includes('Build'), 'Build restored with its tooltip; got ' + show(tabLabel(t)));
+  await renameTo(env2, t, '', 'enter');
+  w2.movePaneToTab(b2.id, tabOfPane(a2));
+  w2.movePaneToNewTab(b2.id);
+  ok(tabLabel(tabElOfPane(w2, b2)) === paneLabel(b2) && !rawManifest(w2).includes('Build'),
+     'clearing a name is final, even through another move');
+  cleanup(env2);
+});
+
+for (const action of ['close', 'move']) {
+  test('tab name: a named pane leaves an ordinary split by ' + action, async () => {
+    const env = await mkTabEnv(TAB_PLAN(), null, S4); const {win} = env;
+    try {
+      const a = await tConnect(win, 'a.host');
+      await renameTo(env, tabElOfPane(win, a), 'prod', 'enter');
+      const b = await tSplit(win, a, 'h', 'b.host');
+      if (action === 'close') win.closePane(a.id);
+      else win.movePaneToNewTab(a.id);
+      const left = tabElOfPane(win, b);
+      const expected = action === 'close' ? 'prod' : paneLabel(b);
+      ok(tabLabel(left) === expected && tipOf(left).includes(expected),
+         action + ': remaining tab should be ' + expected + ', got ' + tabLabel(left));
+      if (action === 'move') ok(tabLabel(tabElOfPane(win, a)) === 'prod', 'prod moves with the named pane');
+      const stored = JSON.parse(rawManifest(win));
+      ok(stored.tabs.filter(t => t.name === 'prod').length === 1,
+         action + ': exactly one tab saved as prod');
+    } finally { cleanup(env); }
+  });
+}
+
+for (const clear of [false, true]) {
+  test('tab name: both names survive ' + (clear ? 'clearing' : 'renaming') + ' the group', async () => {
+    const env = await mkTabEnv(TAB_PLAN(), null, S4); const {win} = env;
+    try {
+      const a = await tConnect(win, 'a.host');
+      const b = await tNewTab(win, 'b.host');
+      await renameTo(env, tabElOfPane(win, a), 'Logs', 'enter');
+      await renameTo(env, tabElOfPane(win, b), 'Build', 'enter');
+      win.mergeTabInto(tabOfPane(b), a.id, 'right');
+      await renameTo(env, tabElOfPane(win, a), 'Group', 'enter');
+      ok(tabLabel(activeTab(win)) === 'Group', 'the group can have its own title');
+      if (clear) await renameTo(env, tabElOfPane(win, a), '', 'enter');
+      win.movePaneToNewTab(b.id);
+      const labels = [a, b].map(p => tabLabel(tabElOfPane(win, p)));
+      ok(show(labels) === show(['Logs', 'Build']), 'separated titles: ' + show(labels));
+    } finally { cleanup(env); }
+  });
+}
+
+test('tab name: naming a split does not overwrite the original name of the last pane left in it', async () => {
+  const env = await mkTabEnv(TAB_PLAN(), null, S4); const win = env.win;
+  const a = await tConnect(win, 'a.host');
+  const b = a && await tNewTab(win, 'b.host');
+  if (!a || !b) { ok(false, 'setup'); cleanup(env); return; }
+  await renameTo(env, tabElOfPane(win, b), 'Build', 'enter');
+  win.mergeTabInto(tabOfPane(b), a.id, 'right');
+  await renameTo(env, tabElOfPane(win, a), 'Group', 'enter');
+  ok(tabLabel(activeTab(win)) === 'Group', 'the split is called Group');
+  ok(paneLabel(b) === 'Build', 'the pane bar keeps Build; got ' + show(paneLabel(b)));
+  win.movePaneToNewTab(a.id);
+  ok(tabLabel(tabElOfPane(win, a)) === paneLabel(a), 'the unnamed pane has its automatic title');
+  ok(tabLabel(tabElOfPane(win, b)) === 'Build', 'the named pane left behind gets Build; got ' + show(tabLabel(tabElOfPane(win, b))));
+  cleanup(env);
 });
 
 test('tab name: a double-click on another tab shows it as a click would and edits it; no drag, no close, order kept', async () => {

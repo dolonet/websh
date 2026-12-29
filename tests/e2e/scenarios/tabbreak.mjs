@@ -185,7 +185,7 @@ export async function run({ b, t }) {
   t.ok(await until(() => b.ev(`Object.values(panes).length === ${n0} && Object.values(panes).every(p => p.sid)`), 30000) >= 0, '2: after a reload every pane is back');
   const lab2 = await allLabels();
   t.ok(lab2.length === 1 && lab2[0] === 'Bee ' + tag, `2: after the reload one tab called "Bee ${tag}" (${J(lab2)})`);
-  t.ok(!JSON.stringify(await saved()).includes('Cee ' + tag), '2: the merged-away name is gone from the saved layout');
+  t.ok(JSON.stringify(await saved()).includes('Cee ' + tag), '2: the layout remembers the name of the merged pane for later separation');
   const shapeAfter = (await shapes()).map(s => s.replace(/p\d+/g, 'P'));
   t.ok(J(shapeAfter) === J(shapeBefore.map(s => s.replace(/p\d+/g, 'P'))), `2: same layout after the reload (${J(shapeAfter)})`);
   // Pane ids change on reload; find the panes again.
