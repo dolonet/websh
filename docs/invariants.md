@@ -72,22 +72,25 @@ retried in a loop, never shown, never opens a sealed channel.
 Guard: backend and frontend `client_lat` / `input_lat` tests
 (`scripts/codemap.py lat`); I1-I4's guards unchanged.
 
-**I6. Mouse modes remain controlled by terminal applications.** A program
+**I6. Reopening a tmux pane keeps pointer motion out of the shell.** A program
 can exit while DEC 1003/1006 remains enabled. Real pointer motion then
 sends `ESC[<35;x;yM`; bash displays fragments such as `35;5;2M`. In a
 persistent pane this stale state lives inside tmux and can survive a
-reconnect. The current interface has no mouse-reset action or automatic
-reset heuristic: tab switches and alternate-screen exits must not
-silently disable a legitimate application's mouse handling.
-The server's `mouse_reset` endpoint remains for already-cached clients.
-It disables only mouse modes in the owned persistent pane, without
+reconnect. On attach or return to a tab, a pane requesting all pointer
+motion can use `mouse_check` if advertised. Only the original shell in
+the foreground on the normal screen, outside tmux modes, permits an
+automatic reset. Unknown state and live applications keep their modes.
+Recheck the active pane, tty, process and modes before writing. Never
+fall back to the unconditional `mouse_reset` kept for cached clients.
+Both routes disable only mouse modes in the owned persistent pane, without
 shell input, history loss, or changes to another pane. Focus and
-bracketed-paste modes remain unchanged. Its exact-session tmux lookup
+bracketed-paste modes remain unchanged. An exact-session tmux lookup
 needs a trailing colon for pane context: `display-message -t '=session'`
 can exit successfully with an empty pane, while `'=session:'` resolves
 the intended pane. `send-keys -R` changes display/history and is too broad.
-Guard for cached-client compatibility: backend `test_mouse_reset.py`
-(private character PTYs and a real private tmux server).
+Guards: backend `test_mouse_reset.py` (both routes on private PTYs),
+e2e `mouse` (real pointer motion after reload and switching tabs with a
+live program and a partially typed shell command).
 
 **I7. Acknowledging a batch means the entire batch reached the PTY.**
 A write can stop midway through a UTF-8 character. Continue from that

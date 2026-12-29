@@ -2045,6 +2045,7 @@ def config_public():
         # A page can share one waiting output request across any number
         # of panes instead of exhausting HTTP/1.x's per-origin sockets.
         "output_batch": True,
+        "mouse_check": True,
         # Sealed channel: whether this server can open one, and the
         # fingerprint of its identity key (the browser pins it on first
         # use and shows it next to the setting).
@@ -3601,12 +3602,13 @@ class SSHSession(object):
                 proc.stdout.close()
                 proc.stderr.close()
 
-    def reset_mouse_reporting(self):
-        """Explicit recovery of a pane left in application mouse mode.
+    def reset_mouse_reporting(self, *, stale_only=False):
+        """Recover a pane left in application mouse mode.
 
         Write terminal OUTPUT, never send-keys/input: the shell's partial
         command and the pane's screen/history must remain untouched.
         Only mouse modes change; focus and bracketed paste stay as-is.
+        For automatic checks, (False, "") means leave the pane alone.
         """
         if not self.persistent or not self.slot_id:
             return False, "not a persistent session"
@@ -3615,14 +3617,42 @@ class SSHSession(object):
         name = "websh-" + self.slot_id
         # The trailing ':' gives this exact session a pane context.
         # '=name' alone can succeed with an empty display-message result.
+        fmt = "#{pane_id} #{pane_tty}"
+        if stale_only:
+            # mouse_all_flag is DEC 1003 (motion even without a button).
+            # mouse_any_flag would also match ordinary clicks and drags.
+            fmt += (" #{pane_pid} #{pane_current_command} #{mouse_all_flag}"
+                    " #{alternate_on} #{pane_in_mode} #{pane_dead}")
         query = (self.tmux_cmd + " display-message -p -t " +
-                 shlex.quote("=" + name + ":") + " '#{pane_id} #{pane_tty}'")
+                 shlex.quote("=" + name + ":") + " " + shlex.quote(fmt))
         proc, err = self._mux_run(query, 10, "mouse reset lookup timeout")
         if err:
             return False, err
         if proc.returncode != 0:
             return False, "could not resolve the tmux pane"
         fields = proc.stdout.decode("utf-8", "replace").strip().split()
+        guard = ""
+        if stale_only:
+            # Unknown formats on old tmux, copy mode, an alternate screen
+            # or a running program must all leave mouse handling alone.
+            if (len(fields) != 8 or fields[4:] != ["1", "0", "0", "0"]
+                    or not re.fullmatch(r"[1-9][0-9]*", fields[2])
+                    or fields[3] not in ("bash", "zsh", "fish", "ksh", "dash", "sh")):
+                return False, ""
+            pid, shell = fields[2:4]
+            # pane_current_command can fall back to the login shell.
+            # Verify that the pane's original process is itself a shell
+            # and still owns the foreground process group before opening
+            # the tty. If ps cannot tell, skip the repair.
+            guard = ("set -f; fg=$(ps -p " + pid + " -o pgid= -o tpgid= -o comm=) "
+                     '&& set -- $fg && [ "$#:$1:$2:$3" = ' +
+                     shlex.quote("3:" + pid + ":" + pid + ":" + shell) +
+                     " ] || exit 3; ")
+            # Check the active pane in the exact session again, including
+            # its ID, tty, process, foreground command and terminal modes.
+            recheck = query
+            expected = " ".join(fields)
+            fields = fields[:2]
         if (len(fields) != 2 or not re.fullmatch(r"%[0-9]+", fields[0])
                 or not re.fullmatch(r"/dev/(?:pts/[0-9]+|tty[A-Za-z0-9]+)",
                                     fields[1])):
@@ -3631,15 +3661,19 @@ class SSHSession(object):
         # Pin the open tty BEFORE revalidating the stable pane ID. A
         # removed pane's path can be reused; the open fd cannot retarget.
         # The second lookup must not follow a newly active neighbour.
-        command = ("[ -c " + shlex.quote(tty) + " ] && exec 3>" +
-                   shlex.quote(tty) + " && current=$(" + self.tmux_cmd +
-                   " display-message -p -t " + shlex.quote(pane) +
-                   " '#{session_name} #{pane_tty}') && [ \"$current\" = " +
-                   shlex.quote(name + " " + tty) + " ] && "
+        if not stale_only:
+            recheck = (self.tmux_cmd + " display-message -p -t " +
+                       shlex.quote(pane) + " '#{session_name} #{pane_tty}'")
+            expected = name + " " + tty
+        command = (guard + "[ -c " + shlex.quote(tty) + " ] && exec 3>" +
+                   shlex.quote(tty) + " && current=$(" + recheck +
+                   ') && [ "$current" = ' + shlex.quote(expected) + " ] && "
                    "printf '\\033[?9;1000;1001;1002;1003;1005;1006;1015;1016l' >&3")
         proc, err = self._mux_run(command, 10, "mouse reset timeout")
         if err:
             return False, err
+        if stale_only and proc.returncode == 3:
+            return False, ""
         if proc.returncode != 0:
             return False, "could not reset mouse reporting for the tmux pane"
         return True, ""
@@ -5066,6 +5100,7 @@ class Handler(BaseHTTPRequestHandler):
         "upload_finalize": "_upload_finalize",
         "upload_cancel":   "_upload_cancel",
         "tmux_options":    "_tmux_options",
+        "mouse_check":     "_mouse_check",
         "mouse_reset":     "_mouse_reset",
         "rm":              "_rm",
         "mkdir":           "_mkdir",
@@ -6644,8 +6679,13 @@ class Handler(BaseHTTPRequestHandler):
         for start in range(0, len(view), step):
             self.wfile.write(view[start:start + step])
 
-    def _mouse_reset(self):
-        """POST /api/mouse_reset: explicit, owned-pane mouse recovery."""
+    def _mouse_check(self):
+        # A distinct route keeps a new browser from accidentally invoking
+        # the unconditional cached-client action on an older server.
+        self._mouse_reset(stale_only=True)
+
+    def _mouse_reset(self, *, stale_only=False):
+        """POST /api/mouse_reset or /api/mouse_check for an owned pane."""
         if self._side_channel_throttled():
             return
         body = self._json_body()
@@ -6656,6 +6696,13 @@ class Handler(BaseHTTPRequestHandler):
             return
         if not session.persistent:
             self._json({"error": "not a persistent session"}, 400)
+            return
+        if stale_only:
+            reset, err = session.reset_mouse_reporting(stale_only=True)
+            if err:
+                self._json({"error": err}, 502)
+            else:
+                self._json({"ok": True, "reset": reset})
             return
         ok, err = session.reset_mouse_reporting()
         if not ok:

@@ -187,6 +187,20 @@ unknown session is still `{"ok": true}`).
 
 ## Tmux endpoints (persistent sessions)
 
+### POST /api/mouse_check
+Available when `/api/config` advertises `mouse_check: true`. The client
+sends `{"session_id":uuid}` when a persistent pane requests all pointer
+motion on attach or on return to a tab. The same ownership and rate
+limits apply as for `mouse_reset`.
+
+The server checks for DEC 1003 on the normal screen, outside tmux modes,
+and verifies that the pane's original shell owns the foreground process
+group. It rechecks the active pane, tty, process and modes before writing
+mouse-disable output. The reply is `{"ok":true,"reset":true}` after a
+repair or `{"ok":true,"reset":false}` when the checks do not establish
+stale tracking. A lookup or write failure returns 502. Clients must
+never fall back to `mouse_reset` for an automatic check.
+
 ### POST /api/mouse_reset
 Explicit mouse-reporting recovery for a persistent pane. Body:
 `{"session_id":uuid}`. The session must belong to the caller. Uses the
@@ -200,9 +214,8 @@ character tty, opens that tty, and rechecks the pane's session and tty
 before writing fixed mouse-disable terminal output. No caller-supplied
 path or command is accepted. Nothing is typed into the shell. Screen,
 history, partial input, focus reporting and bracketed paste are retained.
-This endpoint remains available for cached clients. The current browser
-interface exposes no mouse-reset action and does not reset mouse modes
-automatically.
+This explicit action remains available for cached clients. The current
+browser interface has no mouse-reset button.
 
 ### GET /api/tmux_capture?session_id=
 Full scrollback capture over the ControlMaster side-channel. Reply:
@@ -215,8 +228,8 @@ allow-list as connect). Reply `{"ok": true, "applied": [names]}`.
 
 ## File-transfer endpoints
 
-All side-channel endpoints (`upload*`, `ls`, `rm`, `mkdir`, `mv`,
-`download`, `tmux_capture`, `tmux_options`) share a per-IP rate limit →
+All side-channel endpoints (`upload*`, `ls`, `rm`, `mkdir`, `mv`, `download`,
+`tmux_capture`, `tmux_options`, `mouse_check`, `mouse_reset`) share a per-IP rate limit →
 `429 {"error": "rate_limited", "code": "rate_limited"}`. Once the shared
 limit is exhausted, `upload_finalize` and `upload_cancel` each have
 their own reserve per IP, up to 24 calls per window or the configured

@@ -123,10 +123,16 @@ session: `Ctrl+B :set -g status on` (resets on next reconnect).
 
 ## When pointer movement types characters
 
-An application that exits without disabling mouse reporting can leave
-coordinate reports appearing at the shell, such as `35;5;2M`. In tmux,
-that pane state can survive reconnecting. Launching and cleanly exiting
-the affected application can restore its terminal modes.
+If an application exits with all-motion tracking (DEC 1003) enabled,
+moving the pointer can insert coordinates like `35;5;2M` at the shell
+prompt. tmux can remember that mode across reconnects.
 
-Switching tabs and leaving an alternate screen do not automatically
-reset mouse reporting: a running application may still need those events.
+On attach or return to a tab, websh checks panes that request every
+pointer movement. It clears mouse reporting only when the original
+shell is back in the foreground on the normal screen outside tmux
+copy mode. A partial command, history and tmux's own mouse setting
+stay intact. A running application keeps receiving mouse events.
+
+If tmux or `ps` cannot confirm the pane state, websh leaves it alone.
+Launching and cleanly exiting the affected application can restore
+its terminal modes in that case.

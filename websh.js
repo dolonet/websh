@@ -1378,7 +1378,12 @@ function createPane(container) {
     p.paintWatchable = true;
   }
   if (typeof term.onWriteParsed === 'function') {
-    term.onWriteParsed(() => notePaneParsed(p));
+    term.onWriteParsed(() => {
+      notePaneParsed(p);
+      // Only after xterm has parsed the re-attached tmux screen do we
+      // know whether it has requested buttonless motion reports.
+      if (p.inputGate && !p.mouseCheckedOnAttach) checkTmuxMouse(p);
+    });
   }
   // Schedule a font-load-aware settle-loop refit after registration so
   // the helper can guard its RAFs against pane teardown via panes[id].
@@ -2060,6 +2065,7 @@ function showTab(id, o) {
   // buffer (_resyncScroll, ── Moving panes): xterm measured the viewport
   // while it was display:none, or the pane was re-parented.
   ps.forEach(q => {
+    if (changed) checkTmuxMouse(q);
     q._fitDeferred = false;
     applyTermSettings(q);        // a zoom or font change made while hidden
     // ...and repainted in full, expecting a render (── Paint guard).
@@ -3341,6 +3347,7 @@ function closePane(id) {
 function _destroyPane(id, terminate) {
   let p = panes[id];
   if (!p) return;
+  if (p.mouseCheck) p.mouseCheck.abort();
   if (_menus[0] && _menus[0]._pane === id) closeMenus(false);   // its "Move to tab" menu
   // Drop any sessionStorage secrets first — the pane is going away,
   // and so should its plaintext SSH credentials. Vault panes have no
@@ -4311,6 +4318,7 @@ function closeStream(p) {
 //   o.badge      — refresh the pane badge now
 function endSession(p, o) {
   o = o || {};
+  if (p.mouseCheck) p.mouseCheck.abort();
   let sid = p.sid;
   closeStream(p);
   abortPoll(p);
@@ -4404,6 +4412,7 @@ document.addEventListener('visibilitychange', () => {
   }
   let hiddenFor = _lastHiddenAt ? (Date.now() - _lastHiddenAt) : 0;
   _lastHiddenAt = 0;
+  panesInTab(activeTab()).forEach(checkTmuxMouse);
   repaintVisiblePanes();     // any absence (── Paint guard)
   if (hiddenFor < VISIBILITY_PROBE_THRESHOLD_MS) return;
   kickPanesAfterAbsence();
@@ -5324,8 +5333,56 @@ const INPUT_HOLD_MS = 20000;
 // longer than INPUT_GATE_MAX_MS.
 const INPUT_GATE_MAX_MS = 6000;
 
+// A program can die with DEC 1003 on. tmux then asks xterm for every
+// pointer movement even at a shell prompt. Its normal mouse-on setting
+// asks for drags, so healthy shells need no extra request. Only the
+// remote side can tell a stale mode from a live application (I6).
+async function checkTmuxMouse(p) {
+  // A return from sleep may race an old response about an application
+  // that exited while the page was frozen. Always take a fresh snapshot.
+  if (p.mouseCheck) p.mouseCheck.abort();
+  if (!_liveTmux(p) || !serverConfig || !serverConfig.mouse_check ||
+      !p.term.modes || p.term.modes.mouseTrackingMode !== 'any') return;
+  if (p.inputGate) p.mouseCheckedOnAttach = true;
+  let sid = p.sid, root = p.term.element;
+  let ctl = p.mouseCheck = new AbortController();
+  // The first movement back into a tab can beat the reply. Hold just
+  // these DOM events before xterm encodes them. Keys, pasted text, clicks
+  // and drags go through as usual. A live application gets the moves
+  // back. Never replay a stale hover after an error, sleep or timeout.
+  let moves = [];
+  function hold(e) {
+    if (e.buttons || e.shiftKey || p.sid !== sid || ctl.signal.aborted) return;
+    e.stopPropagation();
+    if (moves.length >= 128) moves.shift();
+    moves.push(e);
+  }
+  root.addEventListener('mousemove', hold, true);
+  let started = Date.now(), limit = 2000;
+  let timeout = setTimeout(() => ctl.abort(), limit);
+  let reply;
+  try {
+    reply = await api('mouse_check', {body: {session_id: sid}, signal: ctl.signal});
+  } catch (e) {
+    // Best effort, never fall back to an unconditional mouse_reset.
+  } finally {
+    clearTimeout(timeout);
+    root.removeEventListener('mousemove', hold, true);
+    if (p.mouseCheck === ctl) p.mouseCheck = null;
+  }
+  // A frozen page can process a queued reply before its overdue timer.
+  if (ctl.signal.aborted || Date.now() - started >= limit ||
+      panes[p.id] !== p || p.sid !== sid || document.hidden || paneHidden(p) ||
+      !reply || !reply.ok || reply.reset !== false ||
+      p.term.modes.mouseTrackingMode !== 'any') return;
+  for (let e of moves) {
+    if (root.contains(e.target)) e.target.dispatchEvent(new MouseEvent(e.type, e));
+  }
+}
+
 function armInputGate(p) {
   closeInputGate(p);
+  p.mouseCheckedOnAttach = false;
   p.inputGate = true;
   p.inputGateMax = setTimeout(() => openInputGate(p), INPUT_GATE_MAX_MS);
 }
